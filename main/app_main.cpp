@@ -425,19 +425,19 @@ extern "C" void app_main(void)
         return;
     }
 
-    fan::config_t fan_config;
-    fan_config.fan_control.fan_mode = 0;
-    fan_config.fan_control.fan_mode_sequence = 2;
-    fan_config.fan_control.percent_setting = nullable<uint8_t>(0);
-    fan_config.fan_control.percent_current = 0;
+    air_purifier::config_t air_purifier_config;
+    air_purifier_config.fan_control.fan_mode = 0;
+    air_purifier_config.fan_control.fan_mode_sequence = 2;
+    air_purifier_config.fan_control.percent_setting = nullable<uint8_t>(0);
+    air_purifier_config.fan_control.percent_current = 0;
 
-    endpoint_t *endpoint = fan::create(node, &fan_config, ENDPOINT_FLAG_NONE, nullptr);
+    endpoint_t *endpoint = air_purifier::create(node, &air_purifier_config, ENDPOINT_FLAG_NONE, nullptr);
     if (endpoint == nullptr) {
-        ESP_LOGE(TAG, "Failed to create Fan endpoint");
+        ESP_LOGE(TAG, "Failed to create Air Purifier endpoint");
         return;
     }
     s_fan_endpoint_id = endpoint::get_id(endpoint);
-    ESP_LOGI(TAG, "Matter Fan endpoint created: endpoint_id=%u", s_fan_endpoint_id);
+    ESP_LOGI(TAG, "Matter Air Purifier endpoint created: endpoint_id=%u", s_fan_endpoint_id);
 
     on_off_plug_in_unit::config_t vacation_config;
     vacation_config.on_off.on_off = false;
