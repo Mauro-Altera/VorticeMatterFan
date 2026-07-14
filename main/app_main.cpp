@@ -233,6 +233,25 @@ static void publish_vacation_on(bool on)
     s_last_published_vacation_on = on_value;
 }
 
+static void set_vacation_endpoint_name(endpoint_t *endpoint)
+{
+#if CHIP_CONFIG_USE_ENDPOINT_UNIQUE_ID
+    static char vacation_endpoint_name[] = "Vacanza";
+    cluster_t *descriptor_cluster = cluster::get(endpoint, cluster::descriptor::Id);
+    if (descriptor_cluster == nullptr) {
+        ESP_LOGW(TAG, "Could not set Vacation endpoint name: Descriptor cluster not found");
+        return;
+    }
+
+    if (cluster::descriptor::attribute::create_endpoint_unique_id(
+            descriptor_cluster,
+            vacation_endpoint_name,
+            sizeof(vacation_endpoint_name)) == nullptr) {
+        ESP_LOGW(TAG, "Could not set Vacation endpoint name");
+    }
+#endif
+}
+
 static esp_err_t app_identification_cb(identification::callback_type_t type,
                                        uint16_t endpoint_id,
                                        uint8_t effect_id,
@@ -439,15 +458,16 @@ extern "C" void app_main(void)
     s_fan_endpoint_id = endpoint::get_id(endpoint);
     ESP_LOGI(TAG, "Matter Air Purifier endpoint created: endpoint_id=%u", s_fan_endpoint_id);
 
-    on_off_plug_in_unit::config_t vacation_config;
+    mounted_on_off_control::config_t vacation_config;
     vacation_config.on_off.on_off = false;
-    endpoint_t *vacation_endpoint = on_off_plug_in_unit::create(node, &vacation_config, ENDPOINT_FLAG_NONE, nullptr);
+    endpoint_t *vacation_endpoint = mounted_on_off_control::create(node, &vacation_config, ENDPOINT_FLAG_NONE, nullptr);
     if (vacation_endpoint == nullptr) {
         ESP_LOGE(TAG, "Failed to create Vacation endpoint");
         return;
     }
+    set_vacation_endpoint_name(vacation_endpoint);
     s_vacation_endpoint_id = endpoint::get_id(vacation_endpoint);
-    ESP_LOGI(TAG, "Vacation Mode endpoint created: endpoint_id=%u", s_vacation_endpoint_id);
+    ESP_LOGI(TAG, "Vacation Switch endpoint created: endpoint_id=%u", s_vacation_endpoint_id);
 
 #if CHIP_DEVICE_CONFIG_ENABLE_THREAD
     esp_openthread_platform_config_t openthread_config = {
