@@ -5,6 +5,7 @@
 #include <esp_matter_endpoint.h>
 #include <nvs_flash.h>
 #include <esp_timer.h>
+#include <cstring>
 
 #include <app/server/CommissioningWindowManager.h>
 #include <app/server/Server.h>
@@ -235,21 +236,36 @@ static void publish_vacation_on(bool on)
 
 static void set_vacation_endpoint_name(endpoint_t *endpoint)
 {
-#if CHIP_CONFIG_USE_ENDPOINT_UNIQUE_ID
     static char vacation_endpoint_name[] = "Vacanza";
+
+#if CHIP_CONFIG_USE_ENDPOINT_UNIQUE_ID
     cluster_t *descriptor_cluster = cluster::get(endpoint, cluster::descriptor::Id);
     if (descriptor_cluster == nullptr) {
         ESP_LOGW(TAG, "Could not set Vacation endpoint name: Descriptor cluster not found");
-        return;
-    }
-
-    if (cluster::descriptor::attribute::create_endpoint_unique_id(
+    } else if (cluster::descriptor::attribute::create_endpoint_unique_id(
             descriptor_cluster,
             vacation_endpoint_name,
             sizeof(vacation_endpoint_name)) == nullptr) {
         ESP_LOGW(TAG, "Could not set Vacation endpoint name");
     }
 #endif
+
+    esp_matter::cluster::bridged_device_basic_information::config_t basic_info_config;
+    cluster_t *basic_info_cluster = esp_matter::cluster::bridged_device_basic_information::create(
+        endpoint,
+        &basic_info_config,
+        CLUSTER_FLAG_SERVER);
+    if (basic_info_cluster == nullptr) {
+        ESP_LOGW(TAG, "Could not set Vacation endpoint label: BasicInformation cluster not created");
+        return;
+    }
+
+    if (esp_matter::cluster::bridged_device_basic_information::attribute::create_node_label(
+            basic_info_cluster,
+            vacation_endpoint_name,
+            strlen(vacation_endpoint_name)) == nullptr) {
+        ESP_LOGW(TAG, "Could not set Vacation endpoint label");
+    }
 }
 
 static esp_err_t app_identification_cb(identification::callback_type_t type,
@@ -458,16 +474,16 @@ extern "C" void app_main(void)
     s_fan_endpoint_id = endpoint::get_id(endpoint);
     ESP_LOGI(TAG, "Matter Air Purifier endpoint created: endpoint_id=%u", s_fan_endpoint_id);
 
-    mounted_on_off_control::config_t vacation_config;
+    on_off_plug_in_unit::config_t vacation_config;
     vacation_config.on_off.on_off = false;
-    endpoint_t *vacation_endpoint = mounted_on_off_control::create(node, &vacation_config, ENDPOINT_FLAG_NONE, nullptr);
+    endpoint_t *vacation_endpoint = on_off_plug_in_unit::create(node, &vacation_config, ENDPOINT_FLAG_NONE, nullptr);
     if (vacation_endpoint == nullptr) {
         ESP_LOGE(TAG, "Failed to create Vacation endpoint");
         return;
     }
     set_vacation_endpoint_name(vacation_endpoint);
     s_vacation_endpoint_id = endpoint::get_id(vacation_endpoint);
-    ESP_LOGI(TAG, "Vacation Switch endpoint created: endpoint_id=%u", s_vacation_endpoint_id);
+    ESP_LOGI(TAG, "Vacation Plug-in Unit endpoint created: endpoint_id=%u", s_vacation_endpoint_id);
 
 #if CHIP_DEVICE_CONFIG_ENABLE_THREAD
     esp_openthread_platform_config_t openthread_config = {
