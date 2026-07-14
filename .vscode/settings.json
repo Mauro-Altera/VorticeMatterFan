@@ -1,0 +1,16 @@
+{
+  "idf.currentSetup": "/Users/matter/esp/v5.5.1/esp-idf",
+  "idf.espIdfPath": "/users/matter/esp/v5.5.1/esp-idf",
+  "idf.toolsPath": "/users/matter/.espressif_v5.5",
+  "idf.pythonBinPath": "/users/matter/.espressif_v5.5/python_env/idf5.5_py3.11_env/bin/python",
+  "idf.customExtraVars": {
+    "IDF_TOOLS_PATH": "/users/matter/.espressif_v5.5",
+    "ESP_MATTER_PATH": "/users/matter/.espressif_v5.5/esp-matter",
+    "ESP_MATTER_DEVICE_PATH": "/users/matter/.espressif_v5.5/esp-matter/device_hal/device/esp32_devkit_c"
+  },
+  "idf.customExtraPaths": "/users/matter/.espressif_v5.5/esp-matter/connectedhomeip/connectedhomeip/.environment/cipd/packages/pigweed:/users/matter/.espressif_v5.5/esp-matter/connectedhomeip/connectedhomeip/.environment/cipd/packages/pigweed/bin:/users/matter/.espressif_v5.5/tools/xtensa-esp-elf/esp-14.2.0_20241119/xtensa-esp-elf/bin:/users/matter/.espressif_v5.5/tools/cmake/3.30.2/bin:/users/matter/.espressif_v5.5/tools/ninja/1.12.1",
+  "idf.adapterTargetName": "esp32",
+  "idf.flashType": "UART",
+  "idf.flashBaudRate": "1152000",
+  "idf.port": "/dev/tty.usbserial-14210"
+}

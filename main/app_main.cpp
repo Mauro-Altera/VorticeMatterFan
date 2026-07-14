@@ -1,0 +1,249 @@
+#include <esp_err.h>
+#include <esp_log.h>
+#include <esp_matter.h>
+#include <esp_matter_attribute_utils.h>
+#include <esp_matter_endpoint.h>
+#include <nvs_flash.h>
+
+#include <app/server/CommissioningWindowManager.h>
+#include <app/server/Server.h>
+#include <app/util/attribute-storage.h>
+#include <lib/support/CHIPMem.h>
+#include <platform/CHIPDeviceLayer.h>
+
+#if CHIP_DEVICE_CONFIG_ENABLE_THREAD
+#include <esp_openthread.h>
+#endif
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "hru_modbus.h"
+#include "hru_state.h"
+
+using namespace chip::app::Clusters;
+using namespace esp_matter;
+using namespace esp_matter::endpoint;
+
+static const char *TAG = "vortice_fan";
+static constexpr uint16_t k_commissioning_window_timeout_seconds = 300;
+static constexpr uint32_t k_publish_period_ms = 3000;
+
+static uint16_t s_fan_endpoint_id = 0;
+static bool s_internal_attribute_update = false;
+static uint8_t s_last_published_percent = UINT8_MAX;
+
+static uint8_t clamp_percent(uint8_t percent)
+{
+    return percent > 100 ? 100 : percent;
+}
+
+static uint8_t fan_mode_from_percent(uint8_t percent)
+{
+    if (percent == 0) {
+        return 0; // Off
+    }
+    return 3; // High. PercentSetting carries the requested speed.
+}
+
+static void publish_fan_percent(uint8_t percent)
+{
+    if (s_fan_endpoint_id == 0) {
+        return;
+    }
+
+    percent = clamp_percent(percent);
+    if (percent == s_last_published_percent) {
+        return;
+    }
+
+    s_internal_attribute_update = true;
+    esp_matter_attr_val_t current_percent = esp_matter_uint8(percent);
+    attribute::update(s_fan_endpoint_id,
+                      FanControl::Id,
+                      FanControl::Attributes::PercentCurrent::Id,
+                      &current_percent);
+
+    esp_matter_attr_val_t setting_percent = esp_matter_nullable_uint8(nullable<uint8_t>(percent));
+    attribute::update(s_fan_endpoint_id,
+                      FanControl::Id,
+                      FanControl::Attributes::PercentSetting::Id,
+                      &setting_percent);
+
+    esp_matter_attr_val_t fan_mode = esp_matter_enum8(fan_mode_from_percent(percent));
+    attribute::update(s_fan_endpoint_id,
+                      FanControl::Id,
+                      FanControl::Attributes::FanMode::Id,
+                      &fan_mode);
+    s_internal_attribute_update = false;
+    s_last_published_percent = percent;
+}
+
+static esp_err_t app_identification_cb(identification::callback_type_t type,
+                                       uint16_t endpoint_id,
+                                       uint8_t effect_id,
+                                       uint8_t effect_variant,
+                                       void *priv_data)
+{
+    ESP_LOGI(TAG,
+             "Identify callback: type=%u endpoint=%u effect=%u variant=%u",
+             type,
+             endpoint_id,
+             effect_id,
+             effect_variant);
+    return ESP_OK;
+}
+
+static esp_err_t handle_fan_attribute_update(uint32_t attribute_id, esp_matter_attr_val_t *val)
+{
+    if (s_internal_attribute_update) {
+        return ESP_OK;
+    }
+
+    if (attribute_id == FanControl::Attributes::PercentSetting::Id) {
+        uint8_t percent = clamp_percent(val->val.u8);
+        ESP_LOGI(TAG, "Matter command: PercentSetting=%u", percent);
+        hru_modbus_set_speed(hru_state_matter_percent_to_speed(percent));
+        s_last_published_percent = UINT8_MAX;
+        publish_fan_percent(percent);
+        return ESP_OK;
+    }
+
+    if (attribute_id == FanControl::Attributes::FanMode::Id) {
+        uint8_t percent = val->val.u8 == 0 ? 0 : 100;
+        ESP_LOGI(TAG, "Matter command: FanMode=%u -> PercentSetting=%u", val->val.u8, percent);
+        hru_modbus_set_speed(hru_state_matter_percent_to_speed(percent));
+        s_last_published_percent = UINT8_MAX;
+        publish_fan_percent(percent);
+        return ESP_OK;
+    }
+
+    return ESP_OK;
+}
+
+static esp_err_t app_attribute_update_cb(attribute::callback_type_t type,
+                                         uint16_t endpoint_id,
+                                         uint32_t cluster_id,
+                                         uint32_t attribute_id,
+                                         esp_matter_attr_val_t *val,
+                                         void *priv_data)
+{
+    if ((type == attribute::PRE_UPDATE) && (endpoint_id == s_fan_endpoint_id) && (cluster_id == FanControl::Id)) {
+        return handle_fan_attribute_update(attribute_id, val);
+    }
+
+    return ESP_OK;
+}
+
+static void app_event_cb(const ChipDeviceEvent *event, intptr_t arg)
+{
+    switch (event->Type) {
+    case chip::DeviceLayer::DeviceEventType::kInterfaceIpAddressChanged:
+        ESP_LOGI(TAG, "Interface IP address changed");
+        break;
+
+    case chip::DeviceLayer::DeviceEventType::kCommissioningComplete:
+        ESP_LOGI(TAG, "Commissioning complete");
+        break;
+
+    case chip::DeviceLayer::DeviceEventType::kCommissioningSessionStarted:
+        ESP_LOGI(TAG, "Commissioning session started");
+        break;
+
+    case chip::DeviceLayer::DeviceEventType::kCommissioningSessionStopped:
+        ESP_LOGI(TAG, "Commissioning session stopped");
+        break;
+
+    case chip::DeviceLayer::DeviceEventType::kCommissioningWindowOpened:
+        ESP_LOGI(TAG, "Commissioning window opened");
+        break;
+
+    case chip::DeviceLayer::DeviceEventType::kCommissioningWindowClosed:
+        ESP_LOGI(TAG, "Commissioning window closed");
+        break;
+
+    case chip::DeviceLayer::DeviceEventType::kFabricRemoved:
+        ESP_LOGI(TAG, "Fabric removed");
+        if (chip::Server::GetInstance().GetFabricTable().FabricCount() == 0) {
+            chip::CommissioningWindowManager &commission_mgr =
+                chip::Server::GetInstance().GetCommissioningWindowManager();
+            constexpr auto timeout =
+                chip::System::Clock::Seconds16(k_commissioning_window_timeout_seconds);
+            if (!commission_mgr.IsCommissioningWindowOpen()) {
+                CHIP_ERROR err = commission_mgr.OpenBasicCommissioningWindow(
+                    timeout, chip::CommissioningWindowAdvertisement::kDnssdOnly);
+                if (err != CHIP_NO_ERROR) {
+                    ESP_LOGE(TAG, "Failed to open commissioning window: %" CHIP_ERROR_FORMAT, err.Format());
+                }
+            }
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+static void hru_to_matter_task(void *arg)
+{
+    hru_state_t state = {};
+
+    while (true) {
+        if (hru_state_get_copy(&state)) {
+            publish_fan_percent(hru_state_speed_to_matter_percent(state.speed));
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(k_publish_period_ms));
+    }
+}
+
+extern "C" void app_main(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if ((err == ESP_ERR_NVS_NO_FREE_PAGES) || (err == ESP_ERR_NVS_NEW_VERSION_FOUND)) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+
+    hru_state_init();
+    hru_modbus_start();
+
+    node::config_t node_config;
+    node_t *node = node::create(&node_config, app_attribute_update_cb, app_identification_cb);
+    if (node == nullptr) {
+        ESP_LOGE(TAG, "Failed to create Matter node");
+        return;
+    }
+
+    fan::config_t fan_config;
+    fan_config.fan_control.fan_mode = 0;
+    fan_config.fan_control.fan_mode_sequence = 2;
+    fan_config.fan_control.percent_setting = nullable<uint8_t>(0);
+    fan_config.fan_control.percent_current = 0;
+
+    endpoint_t *endpoint = fan::create(node, &fan_config, ENDPOINT_FLAG_NONE, nullptr);
+    if (endpoint == nullptr) {
+        ESP_LOGE(TAG, "Failed to create Fan endpoint");
+        return;
+    }
+    s_fan_endpoint_id = endpoint::get_id(endpoint);
+    ESP_LOGI(TAG, "Matter Fan endpoint created: endpoint_id=%u", s_fan_endpoint_id);
+
+#if CHIP_DEVICE_CONFIG_ENABLE_THREAD
+    esp_openthread_platform_config_t openthread_config = {
+        .radio_config = ESP_OPENTHREAD_DEFAULT_RADIO_CONFIG(),
+        .host_config = ESP_OPENTHREAD_DEFAULT_HOST_CONFIG(),
+        .port_config = ESP_OPENTHREAD_DEFAULT_PORT_CONFIG(),
+    };
+    set_openthread_platform_config(&openthread_config);
+#endif
+
+    err = esp_matter::start(app_event_cb);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start Matter: %d", err);
+        return;
+    }
+
+    xTaskCreate(hru_to_matter_task, "hru_to_matter", 8192, nullptr, 4, nullptr);
+
+}
