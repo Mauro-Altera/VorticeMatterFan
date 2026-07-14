@@ -4,6 +4,7 @@
 #include <esp_matter_attribute_utils.h>
 #include <esp_matter_endpoint.h>
 #include <nvs_flash.h>
+#include <esp_timer.h>
 
 #include <app/server/CommissioningWindowManager.h>
 #include <app/server/Server.h>
@@ -27,10 +28,15 @@ using namespace esp_matter::endpoint;
 static const char *TAG = "vortice_fan";
 static constexpr uint16_t k_commissioning_window_timeout_seconds = 300;
 static constexpr uint32_t k_publish_period_ms = 3000;
+static constexpr uint32_t k_command_debounce_ms = 600;
 
 static uint16_t s_fan_endpoint_id = 0;
 static bool s_internal_attribute_update = false;
 static uint8_t s_last_published_percent = UINT8_MAX;
+static portMUX_TYPE s_pending_command_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool s_pending_percent_valid = false;
+static uint8_t s_pending_percent = 0;
+static int64_t s_pending_percent_updated_us = 0;
 
 static uint8_t clamp_percent(uint8_t percent)
 {
@@ -43,6 +49,41 @@ static uint8_t fan_mode_from_percent(uint8_t percent)
         return 0; // Off
     }
     return 3; // High. PercentSetting carries the requested speed.
+}
+
+static uint8_t quantize_percent(uint8_t percent)
+{
+    return hru_state_speed_to_matter_percent(hru_state_matter_percent_to_speed(clamp_percent(percent)));
+}
+
+static uint8_t confirmed_percent()
+{
+    if (s_last_published_percent != UINT8_MAX) {
+        return s_last_published_percent;
+    }
+
+    hru_state_t state = {};
+    if (hru_state_get_copy(&state)) {
+        return hru_state_speed_to_matter_percent(state.speed);
+    }
+
+    return 0;
+}
+
+static void keep_attribute_at_confirmed_percent(esp_matter_attr_val_t *val)
+{
+    if (val != nullptr) {
+        val->val.u8 = confirmed_percent();
+    }
+}
+
+static void schedule_percent_command(uint8_t percent)
+{
+    portENTER_CRITICAL(&s_pending_command_lock);
+    s_pending_percent = quantize_percent(percent);
+    s_pending_percent_valid = true;
+    s_pending_percent_updated_us = esp_timer_get_time();
+    portEXIT_CRITICAL(&s_pending_command_lock);
 }
 
 static void publish_fan_percent(uint8_t percent)
@@ -100,20 +141,23 @@ static esp_err_t handle_fan_attribute_update(uint32_t attribute_id, esp_matter_a
     }
 
     if (attribute_id == FanControl::Attributes::PercentSetting::Id) {
-        uint8_t percent = clamp_percent(val->val.u8);
-        ESP_LOGI(TAG, "Matter command: PercentSetting=%u", percent);
-        hru_modbus_set_speed(hru_state_matter_percent_to_speed(percent));
-        s_last_published_percent = UINT8_MAX;
-        publish_fan_percent(percent);
+        uint8_t requested_percent = clamp_percent(val->val.u8);
+        uint8_t target_percent = quantize_percent(requested_percent);
+        ESP_LOGI(TAG, "Matter command: PercentSetting=%u -> pending %u", requested_percent, target_percent);
+        schedule_percent_command(target_percent);
+        keep_attribute_at_confirmed_percent(val);
         return ESP_OK;
     }
 
     if (attribute_id == FanControl::Attributes::FanMode::Id) {
-        uint8_t percent = val->val.u8 == 0 ? 0 : 100;
-        ESP_LOGI(TAG, "Matter command: FanMode=%u -> PercentSetting=%u", val->val.u8, percent);
-        hru_modbus_set_speed(hru_state_matter_percent_to_speed(percent));
-        s_last_published_percent = UINT8_MAX;
-        publish_fan_percent(percent);
+        uint8_t fan_mode = val->val.u8;
+        if (fan_mode == 0) {
+            ESP_LOGI(TAG, "Matter command: FanMode=0 -> pending 0");
+            schedule_percent_command(0);
+        } else {
+            ESP_LOGI(TAG, "Matter command: FanMode=%u ignored; PercentSetting carries the speed", fan_mode);
+        }
+        val->val.u8 = fan_mode_from_percent(confirmed_percent());
         return ESP_OK;
     }
 
@@ -183,6 +227,34 @@ static void app_event_cb(const ChipDeviceEvent *event, intptr_t arg)
     }
 }
 
+static void matter_to_hru_task(void *arg)
+{
+    (void)arg;
+
+    while (true) {
+        bool should_send = false;
+        uint8_t percent = 0;
+        int64_t now_us = esp_timer_get_time();
+
+        portENTER_CRITICAL(&s_pending_command_lock);
+        if (s_pending_percent_valid &&
+            (now_us - s_pending_percent_updated_us) >= (int64_t)k_command_debounce_ms * 1000) {
+            percent = s_pending_percent;
+            s_pending_percent_valid = false;
+            should_send = true;
+        }
+        portEXIT_CRITICAL(&s_pending_command_lock);
+
+        if (should_send) {
+            hru_speed_t speed = hru_state_matter_percent_to_speed(percent);
+            ESP_LOGI(TAG, "Applying debounced Matter command: PercentSetting=%u -> V%d", percent, speed);
+            hru_modbus_set_speed(speed);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
 static void hru_to_matter_task(void *arg)
 {
     hru_state_t state = {};
@@ -245,5 +317,6 @@ extern "C" void app_main(void)
     }
 
     xTaskCreate(hru_to_matter_task, "hru_to_matter", 8192, nullptr, 4, nullptr);
+    xTaskCreate(matter_to_hru_task, "matter_to_hru", 4096, nullptr, 4, nullptr);
 
 }

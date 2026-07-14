@@ -116,6 +116,50 @@ Il mapping e' ancora minimale:
 - `FanMode != Off` viene trattato come 100%.
 - `PercentCurrent`, `PercentSetting` e `FanMode` vengono aggiornati dal task periodico `hru_to_matter`.
 
+## Backend MBUS/Modbus Reale
+
+E' stato aggiunto un primo backend reale Modbus ASCII in `components/hru_modbus`, mantenendo la modalita' mock come fallback.
+
+Default usati, presi dal vecchio firmware ESP32:
+
+```text
+UART port: 2
+TX GPIO: 16
+RX GPIO: 17
+TXEN/RTS GPIO: 23
+Baud: 19200
+Protocollo: Modbus ASCII, address 1, LRC
+```
+
+Il backend legge per ora:
+
+- stato principale da holding register 16399, 13 registri
+- temperature da 8976, 4 registri
+- bypass/nofrost/postheater/allarmi da 8981, 4 registri
+- settings principali da 16401, 15 registri
+
+La velocita' Matter continua a restare discreta. Il comando verso HRU scrive il registro 16400 con function 16, inviando il valore numerico `0..6`. La lettura resta compatibile sia con registri ASCII `'0'..'6'` sia con valori numerici.
+
+Opzioni in `menuconfig`:
+
+```text
+Component config -> HRU Modbus -> Use real HRU Modbus ASCII backend
+Component config -> HRU Modbus -> Fallback to mock state when real Modbus does not respond
+```
+
+Log utili al primo test reale:
+
+```text
+hru_modbus: Real Modbus ASCII backend on UART2 tx=16 rx=17 txen=23 baud=19200
+hru_modbus: Real poll: speed=... temp_int=... bypass=... v5h=...
+hru_modbus: Read status failed: ESP_ERR_TIMEOUT
+hru_modbus: Real write speed: V...
+```
+
+Se il bus non risponde, con il fallback attivo il device Matter resta usabile ma i valori pubblicati sono mock per quel poll.
+
+Per evitare transitori visibili in Apple Home mentre si trascina lo slider, i comandi `PercentSetting` vengono ora debounced per 600 ms: il firmware invia a Modbus solo l'ultimo valore discreto richiesto e continua a pubblicare verso Matter solo la speed confermata dal polling HRU. Le scritture `FanMode` diverse da Off non forzano piu' il 100%, perche' con Apple Home il valore reale arriva tramite `PercentSetting`.
+
 ## Prossimi Step Consigliati
 
 1. Verificare da Echo/Alexa quali comandi arrivano realmente:

@@ -1,0 +1,41 @@
+menu "HRU Modbus"
+
+config HRU_MODBUS_REAL_BACKEND
+    bool "Use real HRU Modbus ASCII backend"
+    default y
+    help
+        Use the RS485/MBUS Modbus ASCII protocol used by the Vortice HRU.
+        Disable this to keep the in-firmware mock backend.
+
+config HRU_MODBUS_MOCK_FALLBACK
+    bool "Fallback to mock state when real Modbus does not respond"
+    depends on HRU_MODBUS_REAL_BACKEND
+    default y
+    help
+        Keeps Matter usable while the physical bus is being wired or debugged.
+
+config HRU_MODBUS_UART_PORT_NUM
+    int "HRU Modbus UART port"
+    default 2
+
+config HRU_MODBUS_UART_TX_GPIO
+    int "HRU Modbus UART TX GPIO"
+    default 16
+
+config HRU_MODBUS_UART_RX_GPIO
+    int "HRU Modbus UART RX GPIO"
+    default 17
+
+config HRU_MODBUS_UART_TXEN_GPIO
+    int "HRU Modbus RS485 TX enable GPIO"
+    default 23
+
+config HRU_MODBUS_BAUD_RATE
+    int "HRU Modbus baud rate"
+    default 19200
+
+config HRU_MODBUS_POLL_MS
+    int "HRU Modbus poll interval in ms"
+    default 2000
+
+endmenu
