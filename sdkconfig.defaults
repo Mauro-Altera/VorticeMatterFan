@@ -12,3 +12,6 @@ CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
 CONFIG_PARTITION_TABLE_OFFSET=0xC000
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# Home Assistant compatibility: keep experimental Mode Select endpoint disabled by default.
+# CONFIG_VORTICE_ENABLE_MODE_SELECT is not set

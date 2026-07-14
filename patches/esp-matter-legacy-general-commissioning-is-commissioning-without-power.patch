@@ -1,0 +1,81 @@
+diff --git a/components/esp_matter/data_model/legacy/esp_matter_attribute.cpp b/components/esp_matter/data_model/legacy/esp_matter_attribute.cpp
+--- a/components/esp_matter/data_model/legacy/esp_matter_attribute.cpp
++++ b/components/esp_matter/data_model/legacy/esp_matter_attribute.cpp
+@@ -392,6 +392,12 @@ attribute_t *create_supports_concurrent_connection(cluster_t *cluster, bool value)
+                                          ATTRIBUTE_FLAG_MANAGED_INTERNALLY, esp_matter_attr_val(value));
+ }
+ 
++attribute_t *create_is_commissioning_without_power(cluster_t *cluster, bool value)
++{
++    return esp_matter::attribute::create(cluster, GeneralCommissioning::Attributes::IsCommissioningWithoutPower::Id,
++                                         ATTRIBUTE_FLAG_MANAGED_INTERNALLY, esp_matter_attr_val(value));
++}
++
+ attribute_t *create_tc_accepted_version(cluster_t *cluster, uint16_t value)
+ {
+     return esp_matter::attribute::create(cluster, GeneralCommissioning::Attributes::TCAcceptedVersion::Id,
+diff --git a/components/esp_matter/data_model/legacy/esp_matter_attribute_impl.h b/components/esp_matter/data_model/legacy/esp_matter_attribute_impl.h
+--- a/components/esp_matter/data_model/legacy/esp_matter_attribute_impl.h
++++ b/components/esp_matter/data_model/legacy/esp_matter_attribute_impl.h
+@@ -126,6 +126,7 @@ attribute_t *create_basic_commissioning_info(cluster_t *cluster, uint8_t *value,
+ attribute_t *create_regulatory_config(cluster_t *cluster, uint8_t value);
+ attribute_t *create_location_capability(cluster_t *cluster, uint8_t value);
+ attribute_t *create_supports_concurrent_connection(cluster_t *cluster, bool value);
++attribute_t *create_is_commissioning_without_power(cluster_t *cluster, bool value);
+ attribute_t *create_tc_accepted_version(cluster_t *cluster, uint16_t value);
+ attribute_t *create_tc_min_required_version(cluster_t *cluster, uint16_t value);
+ attribute_t *create_tc_acknowledgements(cluster_t *cluster, uint16_t value);
+diff --git a/components/esp_matter/data_model/legacy/esp_matter_cluster.cpp b/components/esp_matter/data_model/legacy/esp_matter_cluster.cpp
+--- a/components/esp_matter/data_model/legacy/esp_matter_cluster.cpp
++++ b/components/esp_matter/data_model/legacy/esp_matter_cluster.cpp
+@@ -405,6 +405,7 @@ cluster_t *create(endpoint_t *endpoint, config_t *config, uint8_t flags)
+         attribute::create_location_capability(cluster, 0);
+         attribute::create_basic_commissioning_info(cluster, NULL, 0, 0);
+         attribute::create_supports_concurrent_connection(cluster, 0);
++        attribute::create_is_commissioning_without_power(cluster, 0);
+ 
+         /* Attributes not managed internally */
+         global::attribute::create_cluster_revision(cluster, cluster_revision);
+diff --git a/components/esp_matter/data_model_provider/clusters/general_commissioning/integration.cpp b/components/esp_matter/data_model_provider/clusters/general_commissioning/integration.cpp
+--- a/components/esp_matter/data_model_provider/clusters/general_commissioning/integration.cpp
++++ b/components/esp_matter/data_model_provider/clusters/general_commissioning/integration.cpp
+@@ -38,10 +38,7 @@ namespace chip::app::Clusters::GeneralCommissioning {
+ GeneralCommissioningCluster * Instance()
+ {
+     GeneralCommissioningCluster::OptionalAttributes optionalAttrs;
+-    if (esp_matter::endpoint::is_attribute_enabled(kRootEndpointId, GeneralCommissioning::Id,
+-                                                   GeneralCommissioning::Attributes::IsCommissioningWithoutPower::Id)) {
+-        optionalAttrs.Set<GeneralCommissioning::Attributes::IsCommissioningWithoutPower::Id>();
+-    }
++    optionalAttrs.Set<GeneralCommissioning::Attributes::IsCommissioningWithoutPower::Id>();
+ 
+     if (!gServer.IsConstructed()) {
+         gServer.Create(
+@@ -69,10 +66,7 @@ void ESPMatterGeneralCommissioningClusterServerInitCallback(EndpointId endpointI
+     VerifyOrReturn(endpointId == kRootEndpointId);
+     if (!gServer.IsConstructed()) {
+         GeneralCommissioningCluster::OptionalAttributes optionalAttrs;
+-        if (esp_matter::endpoint::is_attribute_enabled(endpointId, GeneralCommissioning::Id,
+-                                                       GeneralCommissioning::Attributes::IsCommissioningWithoutPower::Id)) {
+-            optionalAttrs.Set<GeneralCommissioning::Attributes::IsCommissioningWithoutPower::Id>();
+-        }
++        optionalAttrs.Set<GeneralCommissioning::Attributes::IsCommissioningWithoutPower::Id>();
+         gServer.Create(
+         GeneralCommissioningCluster::Context {
+             .commissioningWindowManager = Server::GetInstance().GetCommissioningWindowManager(), //
+diff --git a/connectedhomeip/connectedhomeip/src/app/clusters/general-commissioning-server/GeneralCommissioningCluster.cpp b/connectedhomeip/connectedhomeip/src/app/clusters/general-commissioning-server/GeneralCommissioningCluster.cpp
+--- a/connectedhomeip/connectedhomeip/src/app/clusters/general-commissioning-server/GeneralCommissioningCluster.cpp
++++ b/connectedhomeip/connectedhomeip/src/app/clusters/general-commissioning-server/GeneralCommissioningCluster.cpp
+@@ -233,9 +233,11 @@ DataModel::ActionReturnStatus GeneralCommissioningCluster::ReadAttribute(const D
+     }
+ #endif
+ 
++    case IsCommissioningWithoutPower::Id:
++        return encoder.Encode(false);
++
+     case RecoveryIdentifier::Id:
+     case NetworkRecoveryReason::Id:
+-    case IsCommissioningWithoutPower::Id:
+         // TODO: implement the above - they are currently PROVISIONAL and not supported by AAI
+     default:
+         return Protocols::InteractionModel::Status::UnsupportedAttribute;

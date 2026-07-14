@@ -3,9 +3,14 @@
 #include <esp_matter.h>
 #include <esp_matter_attribute_utils.h>
 #include <esp_matter_endpoint.h>
+#include <esp_matter_attribute_impl.h>
 #include <nvs_flash.h>
 #include <esp_timer.h>
+#include <stdio.h>
+#include <string.h>
 
+#include <app/clusters/mode-base-server/mode-base-cluster-objects.h>
+#include <app/clusters/mode-select-server/supported-modes-manager.h>
 #include <app/server/CommissioningWindowManager.h>
 #include <app/server/Server.h>
 #include <app/util/attribute-storage.h>
@@ -34,9 +39,15 @@ static const char *TAG = "vortice_fan";
 static constexpr uint16_t k_commissioning_window_timeout_seconds = 300;
 static constexpr uint32_t k_publish_period_ms = 3000;
 static constexpr uint32_t k_command_debounce_ms = 600;
+static constexpr uint8_t k_mode_select_auto = 0;
+static constexpr uint8_t k_mode_select_vacation = 1;
+static constexpr char k_node_label[] = "Vortice HRU Fan";
+static constexpr char k_unique_id[] = "VORTICE-HRU-FAN-001";
+static constexpr char k_serial_number[] = "VORTICE-HRU-FAN-001";
 
 static uint16_t s_fan_endpoint_id = 0;
 static uint16_t s_vacation_endpoint_id = 0;
+static uint16_t s_mode_select_endpoint_id = 0;
 static bool s_internal_attribute_update = false;
 static uint8_t s_last_published_percent = UINT8_MAX;
 static portMUX_TYPE s_pending_command_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -44,6 +55,64 @@ static bool s_pending_speed_valid = false;
 static hru_speed_t s_pending_speed = HRU_SPEED_0;
 static int64_t s_pending_speed_updated_us = 0;
 static int8_t s_last_published_vacation_on = -1;
+static int8_t s_last_published_mode_select = -1;
+
+namespace {
+
+using VorticeModeOptionStruct = ModeSelect::Structs::ModeOptionStruct::Type;
+using SemanticTagStructType = ModeSelect::Structs::SemanticTagStruct::Type;
+
+const SemanticTagStructType k_auto_mode_tags[] = {
+    { .mfgCode = static_cast<chip::VendorId>(0), .value = static_cast<uint16_t>(ModeBase::ModeTag::kAuto) },
+};
+
+const SemanticTagStructType k_vacation_mode_tags[] = {
+    { .mfgCode = static_cast<chip::VendorId>(0), .value = static_cast<uint16_t>(ModeBase::ModeTag::kVacation) },
+};
+
+const VorticeModeOptionStruct k_mode_options[] = {
+    {
+        .label = chip::CharSpan::fromCharString("Auto"),
+        .mode = k_mode_select_auto,
+        .semanticTags = chip::app::DataModel::List<const SemanticTagStructType>(k_auto_mode_tags),
+    },
+    {
+        .label = chip::CharSpan::fromCharString("Vacanza"),
+        .mode = k_mode_select_vacation,
+        .semanticTags = chip::app::DataModel::List<const SemanticTagStructType>(k_vacation_mode_tags),
+    },
+};
+
+class VorticeModeSelectManager : public ModeSelect::SupportedModesManager {
+public:
+    ModeOptionsProvider getModeOptionsProvider(chip::EndpointId endpoint_id) const override
+    {
+        if (endpoint_id != s_mode_select_endpoint_id) {
+            return ModeOptionsProvider();
+        }
+
+        return ModeOptionsProvider(k_mode_options, k_mode_options + (sizeof(k_mode_options) / sizeof(k_mode_options[0])));
+    }
+
+    chip::Protocols::InteractionModel::Status getModeOptionByMode(chip::EndpointId endpoint_id,
+                                                                   uint8_t mode,
+                                                                   const VorticeModeOptionStruct **data_ptr) const override
+    {
+        ModeOptionsProvider provider = getModeOptionsProvider(endpoint_id);
+        for (const auto &option : provider) {
+            if (option.mode == mode) {
+                *data_ptr = &option;
+                return chip::Protocols::InteractionModel::Status::Success;
+            }
+        }
+
+        return chip::Protocols::InteractionModel::Status::NotFound;
+    }
+};
+
+VorticeModeSelectManager s_mode_select_manager;
+
+} // namespace
 
 static void open_commissioning_window()
 {
@@ -233,6 +302,26 @@ static void publish_vacation_on(bool on)
     s_last_published_vacation_on = on_value;
 }
 
+static void publish_mode_select(uint8_t mode)
+{
+    if (s_mode_select_endpoint_id == 0) {
+        return;
+    }
+
+    if (mode == s_last_published_mode_select) {
+        return;
+    }
+
+    s_internal_attribute_update = true;
+    esp_matter_attr_val_t current_mode = esp_matter_uint8(mode);
+    attribute::update(s_mode_select_endpoint_id,
+                      ModeSelect::Id,
+                      ModeSelect::Attributes::CurrentMode::Id,
+                      &current_mode);
+    s_internal_attribute_update = false;
+    s_last_published_mode_select = mode;
+}
+
 static esp_err_t app_identification_cb(identification::callback_type_t type,
                                        uint16_t endpoint_id,
                                        uint8_t effect_id,
@@ -296,6 +385,33 @@ static esp_err_t handle_vacation_attribute_update(uint32_t attribute_id, esp_mat
     return ESP_OK;
 }
 
+static esp_err_t handle_mode_select_attribute_update(uint32_t attribute_id, esp_matter_attr_val_t *val)
+{
+    if (s_internal_attribute_update) {
+        return ESP_OK;
+    }
+
+    if (attribute_id == ModeSelect::Attributes::CurrentMode::Id) {
+        hru_model_t model = current_hru_model();
+        uint8_t mode = val->val.u8;
+        hru_speed_t speed = HRU_SPEED_2;
+
+        if (mode == k_mode_select_vacation) {
+            speed = hru_state_model_vacation_speed(model);
+        } else if (mode != k_mode_select_auto) {
+            ESP_LOGW(TAG, "Matter command: unsupported ModeSelect mode=%u", mode);
+            return ESP_ERR_INVALID_ARG;
+        }
+
+        ESP_LOGI(TAG, "Matter command: ModeSelect=%s model=%d -> V%d",
+                 mode == k_mode_select_vacation ? "Vacanza" : "Auto", model, speed);
+        schedule_speed_command(speed);
+        return ESP_OK;
+    }
+
+    return ESP_OK;
+}
+
 static esp_err_t app_attribute_update_cb(attribute::callback_type_t type,
                                          uint16_t endpoint_id,
                                          uint32_t cluster_id,
@@ -309,6 +425,11 @@ static esp_err_t app_attribute_update_cb(attribute::callback_type_t type,
 
     if ((type == attribute::PRE_UPDATE) && (endpoint_id == s_vacation_endpoint_id) && (cluster_id == OnOff::Id)) {
         return handle_vacation_attribute_update(attribute_id, val);
+    }
+
+    if ((type == attribute::PRE_UPDATE) && (endpoint_id == s_mode_select_endpoint_id) &&
+        (cluster_id == ModeSelect::Id)) {
+        return handle_mode_select_attribute_update(attribute_id, val);
     }
 
     return ESP_OK;
@@ -399,6 +520,7 @@ static void hru_to_matter_task(void *arg)
             hru_speed_t vacation_speed = hru_state_model_vacation_speed(state.model);
             bool vacation_on = state.speed == vacation_speed;
             publish_vacation_on(vacation_on);
+            publish_mode_select(vacation_on ? k_mode_select_vacation : k_mode_select_auto);
             publish_fan_percent(vacation_on ? 0 : hru_state_speed_to_matter_percent_for_model(state.model, state.speed));
         }
 
@@ -418,14 +540,32 @@ extern "C" void app_main(void)
     hru_state_init();
     hru_modbus_start();
 
-    node::config_t node_config;
+    node::config_t node_config = {};
+    snprintf(node_config.root_node.basic_information.node_label,
+             sizeof(node_config.root_node.basic_information.node_label),
+             "%s",
+             k_node_label);
+    snprintf(node_config.root_node.basic_information.unique_id,
+             sizeof(node_config.root_node.basic_information.unique_id),
+             "%s",
+             k_unique_id);
     node_t *node = node::create(&node_config, app_attribute_update_cb, app_identification_cb);
     if (node == nullptr) {
         ESP_LOGE(TAG, "Failed to create Matter node");
         return;
     }
 
-    fan::config_t fan_config;
+    cluster_t *basic_info_cluster = esp_matter::cluster::get(static_cast<uint16_t>(0), BasicInformation::Id);
+    if (basic_info_cluster != nullptr) {
+        cluster::basic_information::attribute::create_serial_number(
+            basic_info_cluster,
+            const_cast<char *>(k_serial_number),
+            strlen(k_serial_number));
+    } else {
+        ESP_LOGW(TAG, "Basic Information cluster not found; serial number not added");
+    }
+
+    fan::config_t fan_config = {};
     fan_config.fan_control.fan_mode = 0;
     fan_config.fan_control.fan_mode_sequence = 2;
     fan_config.fan_control.percent_setting = nullable<uint8_t>(0);
@@ -439,7 +579,7 @@ extern "C" void app_main(void)
     s_fan_endpoint_id = endpoint::get_id(endpoint);
     ESP_LOGI(TAG, "Matter Fan endpoint created: endpoint_id=%u", s_fan_endpoint_id);
 
-    on_off_plug_in_unit::config_t vacation_config;
+    on_off_plug_in_unit::config_t vacation_config = {};
     vacation_config.on_off.on_off = false;
     endpoint_t *vacation_endpoint = on_off_plug_in_unit::create(node, &vacation_config, ENDPOINT_FLAG_NONE, nullptr);
     if (vacation_endpoint == nullptr) {
@@ -448,6 +588,25 @@ extern "C" void app_main(void)
     }
     s_vacation_endpoint_id = endpoint::get_id(vacation_endpoint);
     ESP_LOGI(TAG, "Vacation Mode endpoint created: endpoint_id=%u", s_vacation_endpoint_id);
+
+#if CONFIG_VORTICE_ENABLE_MODE_SELECT
+    esp_matter::endpoint::mode_select::config_t mode_select_config = {};
+    snprintf(mode_select_config.mode_select.description,
+             sizeof(mode_select_config.mode_select.description),
+             "Vortice Mode");
+    mode_select_config.mode_select.current_mode = k_mode_select_auto;
+    mode_select_config.mode_select.delegate = &s_mode_select_manager;
+    endpoint_t *mode_select_endpoint = esp_matter::endpoint::mode_select::create(
+        node, &mode_select_config, ENDPOINT_FLAG_NONE, nullptr);
+    if (mode_select_endpoint == nullptr) {
+        ESP_LOGE(TAG, "Failed to create Mode Select endpoint");
+        return;
+    }
+    s_mode_select_endpoint_id = endpoint::get_id(mode_select_endpoint);
+    ESP_LOGI(TAG, "Mode Select endpoint created: endpoint_id=%u", s_mode_select_endpoint_id);
+#else
+    ESP_LOGI(TAG, "Mode Select endpoint disabled for controller compatibility test");
+#endif
 
 #if CHIP_DEVICE_CONFIG_ENABLE_THREAD
     esp_openthread_platform_config_t openthread_config = {

@@ -14,4 +14,11 @@ menu "Vortice Matter Fan"
         help
             GPIO level read when the service button is pressed.
 
+    config VORTICE_ENABLE_MODE_SELECT
+        bool "Enable experimental Mode Select endpoint"
+        default n
+        help
+            Expose the experimental Auto/Vacanza Mode Select endpoint. Disable this
+            for conservative controller compatibility testing, such as Home Assistant.
+
 endmenu

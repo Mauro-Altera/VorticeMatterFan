@@ -1,0 +1,22 @@
+diff --git a/components/esp_matter/data_model/legacy/esp_matter_cluster.cpp b/components/esp_matter/data_model/legacy/esp_matter_cluster.cpp
+index ffe07cf5..7d91d9e4 100644
+--- a/components/esp_matter/data_model/legacy/esp_matter_cluster.cpp
++++ b/components/esp_matter/data_model/legacy/esp_matter_cluster.cpp
+@@ -259,7 +259,7 @@ cluster_t *create(endpoint_t *endpoint, config_t *config, uint8_t flags)
+ 
+         if (config) {
+             attribute::create_node_label(cluster, config->node_label, strlen(config->node_label));
+-            attribute::create_unique_id(cluster, config->unique_id, sizeof(config->unique_id));
++            attribute::create_unique_id(cluster, config->unique_id, strnlen(config->unique_id, sizeof(config->unique_id)));
+         } else {
+             ESP_LOGE(TAG, "Config is NULL. Cannot add some attributes.");
+         }
+@@ -909,7 +909,7 @@ cluster_t *create(endpoint_t *endpoint, config_t *config, uint8_t flags)
+         global::attribute::create_cluster_revision(cluster, cluster_revision);
+ 
+         attribute::create_reachable(cluster, config->reachable);
+-        attribute::create_unique_id(cluster, config->unique_id, sizeof(config->unique_id));
++        attribute::create_unique_id(cluster, config->unique_id, strnlen(config->unique_id, sizeof(config->unique_id)));
+         /* Events */
+         event::create_reachable_changed(cluster);
+ 

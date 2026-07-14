@@ -170,7 +170,9 @@ Model 100/101:        V1..V4
 Unknown fallback:     V1..V4, aligned with current 100/101 tests
 ```
 
-La velocita' `HRU_MSPEEDxx` e' gestita come modalita' speciale Vacation/Vacanza, fuori dallo slider FanControl. Il firmware espone un secondo endpoint Matter On/Off: ON invia `HRU_MSPEEDxx`, OFF per ora torna a `V2`; piu' avanti OFF verra' collegato alla Base Speed del modello.
+La velocita' `HRU_MSPEEDxx` e' gestita come modalita' speciale Vacation/Vacanza, fuori dallo slider FanControl. Il firmware espone ancora un endpoint Matter On/Off come fallback: ON invia `HRU_MSPEEDxx`, OFF per ora torna a `V2`; piu' avanti OFF verra' collegato alla Base Speed del modello.
+
+E' stato aggiunto anche un endpoint Matter Mode Select sperimentale con due modalita': `Auto` e `Vacanza`. `Vacanza` invia `HRU_MSPEEDxx`; `Auto` per ora torna a `V2`. Il polling HRU riallinea sia On/Off sia Mode Select alla velocita' reale rilevata.
 
 ## Pulsante Fisico di Servizio
 
@@ -187,6 +189,48 @@ Comportamento:
 
 - click breve: apre una Basic Commissioning Window Matter per 300 secondi via DNS-SD, utile per aggiungere una nuova fabric/ecosistema come Apple Home senza cancellare il device.
 - pressione lunga: usa `app_reset_button_register()` di esp-matter e avvia il factory reset al rilascio.
+
+## Patch Locale esp-matter
+
+La copia locale di esp-matter in `/users/matter/.espressif_v5.5/esp-matter` contiene una patch minima per eliminare il log al boot:
+
+```text
+esp_matter_attribute: Could not create attribute, string length out of bound
+```
+
+Causa: nel data model legacy, `BasicInformation.UniqueId` e `BridgedDeviceBasicInformation.UniqueId` venivano creati usando `sizeof(config->unique_id)`, cioe` 33 byte incluso terminatore, mentre il limite Matter e` 32. La patch usa `strnlen(config->unique_id, sizeof(config->unique_id))`.
+
+Patch salvata nel progetto:
+
+```text
+patches/esp-matter-legacy-unique-id-strnlen.patch
+```
+
+Se esp-matter viene reinstallato o aggiornato, riapplicarla con:
+
+```sh
+cd /users/matter/.espressif_v5.5/esp-matter
+git apply /Users/maurik/Projects/VorticeMatterFan/patches/esp-matter-legacy-unique-id-strnlen.patch
+```
+
+Dopo averla applicata, ricompilare il progetto Matter.
+
+La stessa copia locale contiene anche una patch di compatibilita' Home Assistant per il cluster `GeneralCommissioning`: il data model legacy non creava l'attributo `IsCommissioningWithoutPower` (`0x000C`), che HA legge durante il commissioning. La patch aggiunge `create_is_commissioning_without_power()`, lo inizializza a `false` insieme agli altri attributi interni del cluster, abilita sempre questo optional attribute nel provider `data_model_provider/clusters/general_commissioning/integration.cpp`, e modifica `GeneralCommissioningCluster.cpp` per rispondere `false` alla read di `IsCommissioningWithoutPower` invece di `UnsupportedAttribute`.
+
+Patch salvata nel progetto:
+
+```text
+patches/esp-matter-legacy-general-commissioning-is-commissioning-without-power.patch
+```
+
+Se esp-matter viene reinstallato o aggiornato, riapplicarla con:
+
+```sh
+cd /users/matter/.espressif_v5.5/esp-matter
+git apply /Users/maurik/Projects/VorticeMatterFan/patches/esp-matter-legacy-general-commissioning-is-commissioning-without-power.patch
+```
+
+Dopo averla applicata, ricompilare il progetto Matter.
 
 ## Prossimi Step Consigliati
 
