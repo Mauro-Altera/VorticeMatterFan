@@ -160,6 +160,34 @@ Se il bus non risponde, con il fallback attivo il device Matter resta usabile ma
 
 Per evitare transitori visibili in Apple Home mentre si trascina lo slider, i comandi `PercentSetting` vengono ora debounced per 600 ms: il firmware invia a Modbus solo l'ultimo valore discreto richiesto e continua a pubblicare verso Matter solo la speed confermata dal polling HRU. Le scritture `FanMode` diverse da Off non forzano piu' il 100%, perche' con Apple Home il valore reale arriva tramite `PercentSetting`.
 
+La lettura modello usa `READ_REPORT_SLAVE_ID` (function `0x11`) come nel vecchio firmware. Gli step Matter normali sono calcolati usando solo `HRU_MSPEEDxx - 1`; le velocita' speciali, come Holiday/Away/Base, sono volutamente escluse per ora.
+
+```text
+Model 75/64:          V1..V3
+Model 72/73/65:       V1..V4
+Model 76/77:          V1..V5
+Model 100/101:        V1..V4
+Unknown fallback:     V1..V4, aligned with current 100/101 tests
+```
+
+La velocita' `HRU_MSPEEDxx` e' gestita come modalita' speciale Vacation/Vacanza, fuori dallo slider FanControl. Il firmware espone un secondo endpoint Matter On/Off: ON invia `HRU_MSPEEDxx`, OFF per ora torna a `V2`; piu' avanti OFF verra' collegato alla Base Speed del modello.
+
+## Pulsante Fisico di Servizio
+
+E' stato aggiunto un pulsante di servizio configurabile da `menuconfig`:
+
+```text
+Vortice Matter Fan -> Service button GPIO
+Vortice Matter Fan -> Service button active level
+```
+
+Default attuale: GPIO0, attivo basso, pensato per il tasto BOOT sulle dev board ESP32.
+
+Comportamento:
+
+- click breve: apre una Basic Commissioning Window Matter per 300 secondi via DNS-SD, utile per aggiungere una nuova fabric/ecosistema come Apple Home senza cancellare il device.
+- pressione lunga: usa `app_reset_button_register()` di esp-matter e avvia il factory reset al rilascio.
+
 ## Prossimi Step Consigliati
 
 1. Verificare da Echo/Alexa quali comandi arrivano realmente:

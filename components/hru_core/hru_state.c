@@ -56,49 +56,102 @@ void hru_state_update_from_modbus(const hru_state_t *state)
     xSemaphoreGive(s_hru_state_mutex);
 }
 
-uint8_t hru_state_speed_to_matter_percent(hru_speed_t speed)
+uint8_t hru_state_model_normal_max_speed(hru_model_t model)
 {
-    switch (speed)
+    switch (model)
     {
-    case HRU_SPEED_0:
-        return 0;
-    case HRU_SPEED_1:
-        return 20;
-    case HRU_SPEED_2:
-        return 40;
-    case HRU_SPEED_3:
-        return 60;
-    case HRU_SPEED_4:
-        return 80;
-    case HRU_SPEED_5:
-    case HRU_SPEED_6:
-        return 100;
+    case HRU_MODEL_75:
+    case HRU_MODEL_64:
+        return 3;
+
+    case HRU_MODEL_72:
+    case HRU_MODEL_73:
+    case HRU_MODEL_65:
+    case HRU_MODEL_100:
+    case HRU_MODEL_101:
+        return 4;
+
+    case HRU_MODEL_76:
+    case HRU_MODEL_77:
+        return 5;
+
+    case HRU_MODEL_UNKNOWN:
     default:
-        return 0;
+        return 4;
     }
 }
 
-hru_speed_t hru_state_matter_percent_to_speed(uint8_t percent)
+hru_speed_t hru_state_model_vacation_speed(hru_model_t model)
+{
+    switch (model)
+    {
+    case HRU_MODEL_75:
+    case HRU_MODEL_64:
+        return HRU_SPEED_4;
+
+    case HRU_MODEL_72:
+    case HRU_MODEL_73:
+    case HRU_MODEL_65:
+    case HRU_MODEL_100:
+    case HRU_MODEL_101:
+    case HRU_MODEL_UNKNOWN:
+        return HRU_SPEED_5;
+
+    case HRU_MODEL_76:
+    case HRU_MODEL_77:
+    default:
+        return HRU_SPEED_6;
+    }
+}
+
+uint8_t hru_state_speed_to_matter_percent_for_model(hru_model_t model, hru_speed_t speed)
+{
+    if (speed <= HRU_SPEED_0)
+    {
+        return 0;
+    }
+
+    uint8_t normal_max_speed = hru_state_model_normal_max_speed(model);
+    if (speed >= (hru_speed_t)normal_max_speed)
+    {
+        return 100;
+    }
+
+    return (uint8_t)(((uint16_t)speed * 100U) / normal_max_speed);
+}
+
+hru_speed_t hru_state_matter_percent_to_speed_for_model(hru_model_t model, uint8_t percent)
 {
     if (percent == 0)
     {
         return HRU_SPEED_0;
     }
-    if (percent <= 20)
+
+    if (percent > 100)
     {
-        return HRU_SPEED_1;
+        percent = 100;
     }
-    if (percent <= 40)
+
+    uint8_t normal_max_speed = hru_state_model_normal_max_speed(model);
+    uint8_t speed = (uint8_t)(((uint16_t)percent * normal_max_speed + 99U) / 100U);
+    if (speed == 0)
     {
-        return HRU_SPEED_2;
+        speed = 1;
     }
-    if (percent <= 60)
+    if (speed > normal_max_speed)
     {
-        return HRU_SPEED_3;
+        speed = normal_max_speed;
     }
-    if (percent <= 80)
-    {
-        return HRU_SPEED_4;
-    }
-    return HRU_SPEED_5;
+
+    return (hru_speed_t)speed;
+}
+
+uint8_t hru_state_speed_to_matter_percent(hru_speed_t speed)
+{
+    return hru_state_speed_to_matter_percent_for_model(HRU_MODEL_UNKNOWN, speed);
+}
+
+hru_speed_t hru_state_matter_percent_to_speed(uint8_t percent)
+{
+    return hru_state_matter_percent_to_speed_for_model(HRU_MODEL_UNKNOWN, percent);
 }

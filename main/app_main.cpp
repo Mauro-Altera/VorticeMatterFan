@@ -9,8 +9,13 @@
 #include <app/server/CommissioningWindowManager.h>
 #include <app/server/Server.h>
 #include <app/util/attribute-storage.h>
+#include <button_gpio.h>
+#include <iot_button.h>
 #include <lib/support/CHIPMem.h>
+#include <lib/support/CodeUtils.h>
 #include <platform/CHIPDeviceLayer.h>
+#include <app_reset.h>
+#include <sdkconfig.h>
 
 #if CHIP_DEVICE_CONFIG_ENABLE_THREAD
 #include <esp_openthread.h>
@@ -31,12 +36,81 @@ static constexpr uint32_t k_publish_period_ms = 3000;
 static constexpr uint32_t k_command_debounce_ms = 600;
 
 static uint16_t s_fan_endpoint_id = 0;
+static uint16_t s_vacation_endpoint_id = 0;
 static bool s_internal_attribute_update = false;
 static uint8_t s_last_published_percent = UINT8_MAX;
 static portMUX_TYPE s_pending_command_lock = portMUX_INITIALIZER_UNLOCKED;
-static bool s_pending_percent_valid = false;
-static uint8_t s_pending_percent = 0;
-static int64_t s_pending_percent_updated_us = 0;
+static bool s_pending_speed_valid = false;
+static hru_speed_t s_pending_speed = HRU_SPEED_0;
+static int64_t s_pending_speed_updated_us = 0;
+static int8_t s_last_published_vacation_on = -1;
+
+static void open_commissioning_window()
+{
+    chip::CommissioningWindowManager &commission_mgr =
+        chip::Server::GetInstance().GetCommissioningWindowManager();
+
+    if (commission_mgr.IsCommissioningWindowOpen()) {
+        ESP_LOGI(TAG, "Commissioning window already open");
+        return;
+    }
+
+    constexpr auto timeout = chip::System::Clock::Seconds16(k_commissioning_window_timeout_seconds);
+    CHIP_ERROR err = commission_mgr.OpenBasicCommissioningWindow(
+        timeout, chip::CommissioningWindowAdvertisement::kDnssdOnly);
+    if (err != CHIP_NO_ERROR) {
+        ESP_LOGE(TAG, "Failed to open commissioning window: %" CHIP_ERROR_FORMAT, err.Format());
+        return;
+    }
+
+    ESP_LOGI(TAG, "Commissioning window opened from service button");
+}
+
+static void service_button_short_press_cb(void *arg, void *data)
+{
+    (void)arg;
+    (void)data;
+
+    ESP_LOGI(TAG, "Service button short press: opening commissioning window");
+    LogErrorOnFailure(chip::DeviceLayer::PlatformMgr().ScheduleWork([](intptr_t) {
+        open_commissioning_window();
+    }));
+}
+
+static esp_err_t service_button_register()
+{
+    button_handle_t handle = nullptr;
+    const button_config_t button_config = {};
+    const button_gpio_config_t gpio_config = {
+        .gpio_num = CONFIG_VORTICE_SERVICE_BUTTON_GPIO,
+        .active_level = CONFIG_VORTICE_SERVICE_BUTTON_ACTIVE_LEVEL,
+        .enable_power_save = false,
+        .disable_pull = false,
+    };
+
+    esp_err_t err = iot_button_new_gpio_device(&button_config, &gpio_config, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to create service button on GPIO%d: %d",
+                 CONFIG_VORTICE_SERVICE_BUTTON_GPIO, err);
+        return err;
+    }
+
+    err = iot_button_register_cb(handle, BUTTON_SINGLE_CLICK, nullptr, service_button_short_press_cb, nullptr);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to register service button short press: %d", err);
+        return err;
+    }
+
+    err = app_reset_button_register(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to register service button factory reset: %d", err);
+        return err;
+    }
+
+    ESP_LOGI(TAG, "Service button registered on GPIO%d active_level=%d",
+             CONFIG_VORTICE_SERVICE_BUTTON_GPIO, CONFIG_VORTICE_SERVICE_BUTTON_ACTIVE_LEVEL);
+    return ESP_OK;
+}
 
 static uint8_t clamp_percent(uint8_t percent)
 {
@@ -51,9 +125,21 @@ static uint8_t fan_mode_from_percent(uint8_t percent)
     return 3; // High. PercentSetting carries the requested speed.
 }
 
+static hru_model_t current_hru_model()
+{
+    hru_state_t state = {};
+    if (hru_state_get_copy(&state)) {
+        return state.model;
+    }
+
+    return HRU_MODEL_UNKNOWN;
+}
+
 static uint8_t quantize_percent(uint8_t percent)
 {
-    return hru_state_speed_to_matter_percent(hru_state_matter_percent_to_speed(clamp_percent(percent)));
+    hru_model_t model = current_hru_model();
+    hru_speed_t speed = hru_state_matter_percent_to_speed_for_model(model, clamp_percent(percent));
+    return hru_state_speed_to_matter_percent_for_model(model, speed);
 }
 
 static uint8_t confirmed_percent()
@@ -64,7 +150,7 @@ static uint8_t confirmed_percent()
 
     hru_state_t state = {};
     if (hru_state_get_copy(&state)) {
-        return hru_state_speed_to_matter_percent(state.speed);
+        return hru_state_speed_to_matter_percent_for_model(state.model, state.speed);
     }
 
     return 0;
@@ -77,13 +163,20 @@ static void keep_attribute_at_confirmed_percent(esp_matter_attr_val_t *val)
     }
 }
 
-static void schedule_percent_command(uint8_t percent)
+static void schedule_speed_command(hru_speed_t speed)
 {
     portENTER_CRITICAL(&s_pending_command_lock);
-    s_pending_percent = quantize_percent(percent);
-    s_pending_percent_valid = true;
-    s_pending_percent_updated_us = esp_timer_get_time();
+    s_pending_speed = speed;
+    s_pending_speed_valid = true;
+    s_pending_speed_updated_us = esp_timer_get_time();
     portEXIT_CRITICAL(&s_pending_command_lock);
+}
+
+static void schedule_percent_command(uint8_t percent)
+{
+    hru_model_t model = current_hru_model();
+    hru_speed_t speed = hru_state_matter_percent_to_speed_for_model(model, quantize_percent(percent));
+    schedule_speed_command(speed);
 }
 
 static void publish_fan_percent(uint8_t percent)
@@ -117,6 +210,27 @@ static void publish_fan_percent(uint8_t percent)
                       &fan_mode);
     s_internal_attribute_update = false;
     s_last_published_percent = percent;
+}
+
+static void publish_vacation_on(bool on)
+{
+    if (s_vacation_endpoint_id == 0) {
+        return;
+    }
+
+    int8_t on_value = on ? 1 : 0;
+    if (on_value == s_last_published_vacation_on) {
+        return;
+    }
+
+    s_internal_attribute_update = true;
+    esp_matter_attr_val_t on_off = esp_matter_bool(on);
+    attribute::update(s_vacation_endpoint_id,
+                      OnOff::Id,
+                      OnOff::Attributes::OnOff::Id,
+                      &on_off);
+    s_internal_attribute_update = false;
+    s_last_published_vacation_on = on_value;
 }
 
 static esp_err_t app_identification_cb(identification::callback_type_t type,
@@ -164,6 +278,24 @@ static esp_err_t handle_fan_attribute_update(uint32_t attribute_id, esp_matter_a
     return ESP_OK;
 }
 
+static esp_err_t handle_vacation_attribute_update(uint32_t attribute_id, esp_matter_attr_val_t *val)
+{
+    if (s_internal_attribute_update) {
+        return ESP_OK;
+    }
+
+    if (attribute_id == OnOff::Attributes::OnOff::Id) {
+        hru_model_t model = current_hru_model();
+        hru_speed_t speed = val->val.b ? hru_state_model_vacation_speed(model) : HRU_SPEED_2;
+        ESP_LOGI(TAG, "Matter command: Vacation=%s model=%d -> V%d",
+                 val->val.b ? "on" : "off", model, speed);
+        schedule_speed_command(speed);
+        return ESP_OK;
+    }
+
+    return ESP_OK;
+}
+
 static esp_err_t app_attribute_update_cb(attribute::callback_type_t type,
                                          uint16_t endpoint_id,
                                          uint32_t cluster_id,
@@ -173,6 +305,10 @@ static esp_err_t app_attribute_update_cb(attribute::callback_type_t type,
 {
     if ((type == attribute::PRE_UPDATE) && (endpoint_id == s_fan_endpoint_id) && (cluster_id == FanControl::Id)) {
         return handle_fan_attribute_update(attribute_id, val);
+    }
+
+    if ((type == attribute::PRE_UPDATE) && (endpoint_id == s_vacation_endpoint_id) && (cluster_id == OnOff::Id)) {
+        return handle_vacation_attribute_update(attribute_id, val);
     }
 
     return ESP_OK;
@@ -233,21 +369,20 @@ static void matter_to_hru_task(void *arg)
 
     while (true) {
         bool should_send = false;
-        uint8_t percent = 0;
+        hru_speed_t speed = HRU_SPEED_0;
         int64_t now_us = esp_timer_get_time();
 
         portENTER_CRITICAL(&s_pending_command_lock);
-        if (s_pending_percent_valid &&
-            (now_us - s_pending_percent_updated_us) >= (int64_t)k_command_debounce_ms * 1000) {
-            percent = s_pending_percent;
-            s_pending_percent_valid = false;
+        if (s_pending_speed_valid &&
+            (now_us - s_pending_speed_updated_us) >= (int64_t)k_command_debounce_ms * 1000) {
+            speed = s_pending_speed;
+            s_pending_speed_valid = false;
             should_send = true;
         }
         portEXIT_CRITICAL(&s_pending_command_lock);
 
         if (should_send) {
-            hru_speed_t speed = hru_state_matter_percent_to_speed(percent);
-            ESP_LOGI(TAG, "Applying debounced Matter command: PercentSetting=%u -> V%d", percent, speed);
+            ESP_LOGI(TAG, "Applying debounced Matter command: V%d", speed);
             hru_modbus_set_speed(speed);
         }
 
@@ -261,7 +396,10 @@ static void hru_to_matter_task(void *arg)
 
     while (true) {
         if (hru_state_get_copy(&state)) {
-            publish_fan_percent(hru_state_speed_to_matter_percent(state.speed));
+            hru_speed_t vacation_speed = hru_state_model_vacation_speed(state.model);
+            bool vacation_on = state.speed == vacation_speed;
+            publish_vacation_on(vacation_on);
+            publish_fan_percent(vacation_on ? 0 : hru_state_speed_to_matter_percent_for_model(state.model, state.speed));
         }
 
         vTaskDelay(pdMS_TO_TICKS(k_publish_period_ms));
@@ -301,6 +439,16 @@ extern "C" void app_main(void)
     s_fan_endpoint_id = endpoint::get_id(endpoint);
     ESP_LOGI(TAG, "Matter Fan endpoint created: endpoint_id=%u", s_fan_endpoint_id);
 
+    on_off_plug_in_unit::config_t vacation_config;
+    vacation_config.on_off.on_off = false;
+    endpoint_t *vacation_endpoint = on_off_plug_in_unit::create(node, &vacation_config, ENDPOINT_FLAG_NONE, nullptr);
+    if (vacation_endpoint == nullptr) {
+        ESP_LOGE(TAG, "Failed to create Vacation endpoint");
+        return;
+    }
+    s_vacation_endpoint_id = endpoint::get_id(vacation_endpoint);
+    ESP_LOGI(TAG, "Vacation Mode endpoint created: endpoint_id=%u", s_vacation_endpoint_id);
+
 #if CHIP_DEVICE_CONFIG_ENABLE_THREAD
     esp_openthread_platform_config_t openthread_config = {
         .radio_config = ESP_OPENTHREAD_DEFAULT_RADIO_CONFIG(),
@@ -315,6 +463,8 @@ extern "C" void app_main(void)
         ESP_LOGE(TAG, "Failed to start Matter: %d", err);
         return;
     }
+
+    ESP_ERROR_CHECK(service_button_register());
 
     xTaskCreate(hru_to_matter_task, "hru_to_matter", 8192, nullptr, 4, nullptr);
     xTaskCreate(matter_to_hru_task, "matter_to_hru", 4096, nullptr, 4, nullptr);

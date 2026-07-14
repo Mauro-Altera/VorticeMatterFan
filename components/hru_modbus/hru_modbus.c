@@ -50,6 +50,7 @@ static const char *TAG = "hru_modbus";
 
 #define HRU_MODBUS_FUNC_READ_HOLDING_REGS 0x03
 #define HRU_MODBUS_FUNC_PRESET_MULTIPLE_REGS 0x10
+#define HRU_MODBUS_FUNC_READ_SLAVE_ID 0x11
 
 #define HRU_ONOFF_ADDR 16399
 #define HRU_SPEED_ADDR 16400
@@ -288,6 +289,59 @@ static esp_err_t hru_modbus_write_register(uint16_t address, uint16_t value)
     return ESP_OK;
 }
 
+static bool hru_modbus_model_from_raw(uint8_t raw_model, hru_model_t *model)
+{
+    switch (raw_model)
+    {
+    case HRU_MODEL_75:
+    case HRU_MODEL_72:
+    case HRU_MODEL_73:
+    case HRU_MODEL_64:
+    case HRU_MODEL_65:
+    case HRU_MODEL_76:
+    case HRU_MODEL_77:
+    case HRU_MODEL_100:
+    case HRU_MODEL_101:
+        *model = (hru_model_t)raw_model;
+        return true;
+
+    default:
+        *model = HRU_MODEL_UNKNOWN;
+        return false;
+    }
+}
+
+static esp_err_t hru_modbus_read_model(hru_model_t *model)
+{
+    uint8_t request[3];
+    uint8_t response[HRU_MODBUS_BUF_SIZE];
+    size_t response_len = 0;
+
+    request[0] = HRU_MODBUS_ADDRESS;
+    request[1] = HRU_MODBUS_FUNC_READ_SLAVE_ID;
+    request[2] = hru_modbus_lrc(request, 2);
+
+    esp_err_t err = hru_modbus_send_request(request, sizeof(request), response, sizeof(response), &response_len);
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    if (response_len < 5 || response[0] != HRU_MODBUS_ADDRESS ||
+        response[1] != HRU_MODBUS_FUNC_READ_SLAVE_ID || response[2] < 1)
+    {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    if (!hru_modbus_model_from_raw(response[3], model))
+    {
+        ESP_LOGW(TAG, "Unsupported HRU model code 0x%02x", response[3]);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    return ESP_OK;
+}
+
 static hru_speed_t hru_modbus_speed_from_register(uint16_t value)
 {
     uint8_t low = (uint8_t)value;
@@ -365,7 +419,21 @@ static bool hru_modbus_poll_real(hru_state_t *state)
     }
 
     state->online = true;
-    state->model = HRU_MODEL_76;
+    if (state->model == HRU_MODEL_UNKNOWN)
+    {
+        hru_model_t detected_model = HRU_MODEL_UNKNOWN;
+        esp_err_t model_err = hru_modbus_read_model(&detected_model);
+        if (model_err == ESP_OK)
+        {
+            state->model = detected_model;
+            ESP_LOGI(TAG, "Detected HRU model=%d normal_max_speed=V%d",
+                     state->model, hru_state_model_normal_max_speed(state->model));
+        }
+        else
+        {
+            ESP_LOGW(TAG, "Read model failed: %s", esp_err_to_name(model_err));
+        }
+    }
     state->speed = hru_modbus_speed_from_register(first_regs[1]);
     state->mode = HRU_MODE_RECOVERY;
 
@@ -417,15 +485,15 @@ static bool hru_modbus_poll_real(hru_state_t *state)
         ESP_LOGW(TAG, "Read settings failed: %s", esp_err_to_name(err));
     }
 
-    ESP_LOGI(TAG, "Real poll: speed=%d temp_int=%d bypass=%d v5h=%u",
-             state->speed, state->temp_int, state->bypass_on, state->v5h);
+    ESP_LOGI(TAG, "Real poll: model=%d speed=%d temp_int=%d bypass=%d v5h=%u",
+             state->model, state->speed, state->temp_int, state->bypass_on, state->v5h);
     return true;
 }
 
 static void hru_modbus_poll_mock(hru_state_t *state)
 {
     state->online = true;
-    state->model = HRU_MODEL_76;
+    state->model = HRU_MODEL_100;
     state->mode = HRU_MODE_RECOVERY;
     state->bypass_on = false;
     state->nofrost_on = false;

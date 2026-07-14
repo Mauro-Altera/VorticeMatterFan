@@ -1,0 +1,17 @@
+menu "Vortice Matter Fan"
+
+    config VORTICE_SERVICE_BUTTON_GPIO
+        int "Service button GPIO"
+        default 0 if IDF_TARGET_ESP32 || IDF_TARGET_ESP32S3
+        default 9
+        help
+            GPIO used for Matter commissioning and factory reset.
+
+    config VORTICE_SERVICE_BUTTON_ACTIVE_LEVEL
+        int "Service button active level"
+        default 0
+        range 0 1
+        help
+            GPIO level read when the service button is pressed.
+
+endmenu

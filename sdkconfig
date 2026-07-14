@@ -433,6 +433,13 @@ CONFIG_PARTITION_TABLE_MD5=y
 # end of Partition Table
 
 #
+# Vortice Matter Fan
+#
+CONFIG_VORTICE_SERVICE_BUTTON_GPIO=0
+CONFIG_VORTICE_SERVICE_BUTTON_ACTIVE_LEVEL=0
+# end of Vortice Matter Fan
+
+#
 # Compiler options
 #
 CONFIG_COMPILER_OPTIMIZATION_DEBUG=y
