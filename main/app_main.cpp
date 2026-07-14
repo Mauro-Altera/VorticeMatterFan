@@ -5,7 +5,6 @@
 #include <esp_matter_endpoint.h>
 #include <nvs_flash.h>
 #include <esp_timer.h>
-#include <cstring>
 
 #include <app/server/CommissioningWindowManager.h>
 #include <app/server/Server.h>
@@ -237,6 +236,15 @@ static void publish_vacation_on(bool on)
 static void set_vacation_endpoint_name(endpoint_t *endpoint)
 {
     static char vacation_endpoint_name[] = "Vacanza";
+    static const chip::app::DataModel::Provider::SemanticTag vacation_tags[] = {
+        {
+            .namespaceID = 0,
+            .tag = 0,
+            .label = chip::MakeOptional(
+                chip::app::DataModel::Nullable<chip::CharSpan>(
+                    chip::CharSpan::fromCharString(vacation_endpoint_name))),
+        },
+    };
 
 #if CHIP_CONFIG_USE_ENDPOINT_UNIQUE_ID
     cluster_t *descriptor_cluster = cluster::get(endpoint, cluster::descriptor::Id);
@@ -250,21 +258,15 @@ static void set_vacation_endpoint_name(endpoint_t *endpoint)
     }
 #endif
 
-    esp_matter::cluster::bridged_device_basic_information::config_t basic_info_config;
-    cluster_t *basic_info_cluster = esp_matter::cluster::bridged_device_basic_information::create(
-        endpoint,
-        &basic_info_config,
-        CLUSTER_FLAG_SERVER);
-    if (basic_info_cluster == nullptr) {
-        ESP_LOGW(TAG, "Could not set Vacation endpoint label: BasicInformation cluster not created");
+    cluster_t *descriptor_cluster_for_tags = cluster::get(endpoint, Descriptor::Id);
+    if (descriptor_cluster_for_tags == nullptr) {
+        ESP_LOGW(TAG, "Could not set Vacation endpoint tag label: Descriptor cluster not found");
         return;
     }
 
-    if (esp_matter::cluster::bridged_device_basic_information::attribute::create_node_label(
-            basic_info_cluster,
-            vacation_endpoint_name,
-            strlen(vacation_endpoint_name)) == nullptr) {
-        ESP_LOGW(TAG, "Could not set Vacation endpoint label");
+    cluster::descriptor::feature::tag_list::add(descriptor_cluster_for_tags);
+    if (endpoint::set_semantic_tags(endpoint, vacation_tags, 1) != ESP_OK) {
+        ESP_LOGW(TAG, "Could not set Vacation endpoint tag label");
     }
 }
 
