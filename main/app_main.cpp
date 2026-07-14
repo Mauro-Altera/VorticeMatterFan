@@ -476,16 +476,16 @@ extern "C" void app_main(void)
     s_fan_endpoint_id = endpoint::get_id(endpoint);
     ESP_LOGI(TAG, "Matter Air Purifier endpoint created: endpoint_id=%u", s_fan_endpoint_id);
 
-    on_off_plug_in_unit::config_t vacation_config;
+    on_off_light::config_t vacation_config;
     vacation_config.on_off.on_off = false;
-    endpoint_t *vacation_endpoint = on_off_plug_in_unit::create(node, &vacation_config, ENDPOINT_FLAG_NONE, nullptr);
+    endpoint_t *vacation_endpoint = on_off_light::create(node, &vacation_config, ENDPOINT_FLAG_NONE, nullptr);
     if (vacation_endpoint == nullptr) {
         ESP_LOGE(TAG, "Failed to create Vacation endpoint");
         return;
     }
     set_vacation_endpoint_name(vacation_endpoint);
     s_vacation_endpoint_id = endpoint::get_id(vacation_endpoint);
-    ESP_LOGI(TAG, "Vacation Plug-in Unit endpoint created: endpoint_id=%u", s_vacation_endpoint_id);
+    ESP_LOGI(TAG, "Vacation On/Off Light endpoint created: endpoint_id=%u", s_vacation_endpoint_id);
 
 #if CHIP_DEVICE_CONFIG_ENABLE_THREAD
     esp_openthread_platform_config_t openthread_config = {
