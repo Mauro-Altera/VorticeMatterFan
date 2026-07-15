@@ -14,6 +14,7 @@
 #include <lib/support/CHIPMem.h>
 #include <lib/support/CodeUtils.h>
 #include <platform/CHIPDeviceLayer.h>
+#include <platform/DeviceInfoProvider.h>
 #include <app_reset.h>
 #include <sdkconfig.h>
 
@@ -44,6 +45,96 @@ static bool s_pending_speed_valid = false;
 static hru_speed_t s_pending_speed = HRU_SPEED_0;
 static int64_t s_pending_speed_updated_us = 0;
 static int8_t s_last_published_vacation_on = -1;
+
+class VacationDeviceInfoProvider : public chip::DeviceLayer::DeviceInfoProvider {
+public:
+    class VacationUserLabelIterator : public UserLabelIterator {
+    public:
+        explicit VacationUserLabelIterator(chip::EndpointId endpoint) : m_endpoint(endpoint) {}
+
+        size_t Count() override
+        {
+            return m_endpoint == s_vacation_endpoint_id ? 1 : 0;
+        }
+
+        bool Next(UserLabelType &output) override
+        {
+            if (m_returned || Count() == 0) {
+                return false;
+            }
+
+            output.label = chip::CharSpan::fromCharString(k_label_name);
+            output.value = chip::CharSpan::fromCharString(k_label_value);
+            m_returned = true;
+            return true;
+        }
+
+        void Release() override
+        {
+            chip::Platform::Delete(this);
+        }
+
+    private:
+        chip::EndpointId m_endpoint = 0;
+        bool m_returned = false;
+    };
+
+    FixedLabelIterator *IterateFixedLabel(chip::EndpointId endpoint) override
+    {
+        (void)endpoint;
+        return nullptr;
+    }
+
+    UserLabelIterator *IterateUserLabel(chip::EndpointId endpoint) override
+    {
+        return chip::Platform::New<VacationUserLabelIterator>(endpoint);
+    }
+
+    SupportedLocalesIterator *IterateSupportedLocales() override
+    {
+        return nullptr;
+    }
+
+    SupportedCalendarTypesIterator *IterateSupportedCalendarTypes() override
+    {
+        return nullptr;
+    }
+
+protected:
+    CHIP_ERROR SetUserLabelAt(chip::EndpointId endpoint, size_t index, const UserLabelType &userLabel) override
+    {
+        (void)endpoint;
+        (void)index;
+        (void)userLabel;
+        return CHIP_NO_ERROR;
+    }
+
+    CHIP_ERROR DeleteUserLabelAt(chip::EndpointId endpoint, size_t index) override
+    {
+        (void)endpoint;
+        (void)index;
+        return CHIP_NO_ERROR;
+    }
+
+    CHIP_ERROR SetUserLabelLength(chip::EndpointId endpoint, size_t val) override
+    {
+        (void)endpoint;
+        (void)val;
+        return CHIP_NO_ERROR;
+    }
+
+    CHIP_ERROR GetUserLabelLength(chip::EndpointId endpoint, size_t &val) override
+    {
+        val = endpoint == s_vacation_endpoint_id ? 1 : 0;
+        return CHIP_NO_ERROR;
+    }
+
+private:
+    static constexpr const char *k_label_name = "name";
+    static constexpr const char *k_label_value = "Vacanza";
+};
+
+static VacationDeviceInfoProvider s_vacation_device_info_provider;
 
 static void open_commissioning_window()
 {
@@ -270,6 +361,11 @@ static void set_vacation_endpoint_name(endpoint_t *endpoint)
     }
 }
 
+static void register_vacation_device_info_provider()
+{
+    chip::DeviceLayer::SetDeviceInfoProvider(&s_vacation_device_info_provider);
+}
+
 static esp_err_t app_identification_cb(identification::callback_type_t type,
                                        uint16_t endpoint_id,
                                        uint8_t effect_id,
@@ -484,6 +580,8 @@ extern "C" void app_main(void)
         return;
     }
     set_vacation_endpoint_name(vacation_endpoint);
+    cluster::user_label::config_t vacation_user_label_config;
+    cluster::user_label::create(vacation_endpoint, &vacation_user_label_config, CLUSTER_FLAG_SERVER);
     s_vacation_endpoint_id = endpoint::get_id(vacation_endpoint);
     ESP_LOGI(TAG, "Vacation On/Off Light endpoint created: endpoint_id=%u", s_vacation_endpoint_id);
 
@@ -495,6 +593,8 @@ extern "C" void app_main(void)
     };
     set_openthread_platform_config(&openthread_config);
 #endif
+
+    register_vacation_device_info_provider();
 
     err = esp_matter::start(app_event_cb);
     if (err != ESP_OK) {
