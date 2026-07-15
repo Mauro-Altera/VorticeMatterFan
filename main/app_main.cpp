@@ -45,8 +45,8 @@ static constexpr int64_t k_command_confirmation_timeout_us = 12 * 1000 * 1000;
 static uint16_t s_fan_endpoint_id = 0;
 static bool s_internal_attribute_update = false;
 static uint8_t s_last_published_percent = UINT8_MAX;
-static int8_t s_last_published_auto_mode = -1;
-static bool s_auto_mode = true;
+static uint8_t s_last_published_fan_mode = UINT8_MAX;
+static uint8_t s_current_fan_mode = k_fan_mode_auto;
 static bool s_ignore_auto_related_percent_setting = false;
 static bool s_ignore_auto_related_manual_mode = false;
 static int64_t s_auto_transition_started_us = 0;
@@ -135,7 +135,8 @@ static uint8_t fan_mode_from_percent(uint8_t percent)
     if (percent == 0) {
         return k_fan_mode_off;
     }
-    return s_auto_mode ? k_fan_mode_auto : k_fan_mode_manual;
+
+    return (s_current_fan_mode == k_fan_mode_auto) ? k_fan_mode_auto : k_fan_mode_manual;
 }
 
 static hru_model_t current_hru_model()
@@ -169,6 +170,20 @@ static uint8_t confirmed_percent()
     return 0;
 }
 
+static uint8_t auto_percent()
+{
+    return hru_state_speed_to_matter_percent_for_model(current_hru_model(), k_auto_speed);
+}
+
+static uint8_t fan_mode_from_reported_state(const hru_state_t *state, uint8_t percent)
+{
+    if ((state == nullptr) || (percent == 0) || (state->speed == HRU_SPEED_0)) {
+        return k_fan_mode_off;
+    }
+
+    return fan_mode_from_percent(percent);
+}
+
 static void keep_attribute_at_confirmed_percent(esp_matter_attr_val_t *val)
 {
     if (val != nullptr) {
@@ -179,7 +194,7 @@ static void keep_attribute_at_confirmed_percent(esp_matter_attr_val_t *val)
 static void keep_attribute_at_auto_percent_setting(esp_matter_attr_val_t *val)
 {
     if (val != nullptr) {
-        *val = esp_matter_nullable_uint8(nullable<uint8_t>());
+        val->val.u8 = auto_percent();
     }
 }
 
@@ -207,15 +222,14 @@ static void schedule_percent_command(uint8_t percent)
     schedule_speed_command(speed);
 }
 
-static void publish_fan_percent(uint8_t percent)
+static void publish_fan_percent(uint8_t percent, uint8_t fan_mode_value)
 {
     if (s_fan_endpoint_id == 0) {
         return;
     }
 
     percent = clamp_percent(percent);
-    int8_t auto_mode = s_auto_mode ? 1 : 0;
-    if ((percent == s_last_published_percent) && (auto_mode == s_last_published_auto_mode)) {
+    if ((percent == s_last_published_percent) && (fan_mode_value == s_last_published_fan_mode)) {
         return;
     }
 
@@ -226,22 +240,20 @@ static void publish_fan_percent(uint8_t percent)
                       FanControl::Attributes::PercentCurrent::Id,
                       &current_percent);
 
-    esp_matter_attr_val_t setting_percent = (s_auto_mode && percent != 0)
-        ? esp_matter_nullable_uint8(nullable<uint8_t>())
-        : esp_matter_nullable_uint8(nullable<uint8_t>(percent));
+    esp_matter_attr_val_t setting_percent = esp_matter_nullable_uint8(nullable<uint8_t>(percent));
     attribute::update(s_fan_endpoint_id,
                       FanControl::Id,
                       FanControl::Attributes::PercentSetting::Id,
                       &setting_percent);
 
-    esp_matter_attr_val_t fan_mode = esp_matter_enum8(fan_mode_from_percent(percent));
+    esp_matter_attr_val_t fan_mode = esp_matter_enum8(fan_mode_value);
     attribute::update(s_fan_endpoint_id,
                       FanControl::Id,
                       FanControl::Attributes::FanMode::Id,
                       &fan_mode);
     s_internal_attribute_update = false;
     s_last_published_percent = percent;
-    s_last_published_auto_mode = auto_mode;
+    s_last_published_fan_mode = fan_mode_value;
 }
 
 static bool hru_state_matches_pending_command(const hru_state_t *state)
@@ -311,7 +323,8 @@ static esp_err_t handle_fan_attribute_update(uint32_t attribute_id, esp_matter_a
         }
 
         uint8_t requested_percent = clamp_percent(val->val.u8);
-        if (s_auto_mode && s_ignore_auto_related_percent_setting && is_inside_auto_transition_guard()) {
+        if (s_current_fan_mode == k_fan_mode_auto && s_ignore_auto_related_percent_setting &&
+            is_inside_auto_transition_guard()) {
             s_ignore_auto_related_percent_setting = false;
             ESP_LOGI(TAG, "Matter command: PercentSetting=%u ignored during Auto transition", requested_percent);
             keep_attribute_at_auto_percent_setting(val);
@@ -321,7 +334,7 @@ static esp_err_t handle_fan_attribute_update(uint32_t attribute_id, esp_matter_a
         s_ignore_auto_related_percent_setting = false;
         s_ignore_auto_related_manual_mode = false;
         uint8_t target_percent = quantize_percent(requested_percent);
-        s_auto_mode = false;
+        s_current_fan_mode = k_fan_mode_manual;
         ESP_LOGI(TAG, "Matter command: PercentSetting=%u -> Manual pending %u", requested_percent, target_percent);
         schedule_percent_command(target_percent);
         keep_attribute_at_confirmed_percent(val);
@@ -333,12 +346,12 @@ static esp_err_t handle_fan_attribute_update(uint32_t attribute_id, esp_matter_a
         if (fan_mode == k_fan_mode_off) {
             s_ignore_auto_related_percent_setting = false;
             s_ignore_auto_related_manual_mode = false;
-            s_auto_mode = false;
+            s_current_fan_mode = k_fan_mode_off;
             ESP_LOGI(TAG, "Matter command: FanMode=Off -> pending 0");
             schedule_percent_command(0);
             val->val.u8 = k_fan_mode_off;
         } else if (fan_mode == k_fan_mode_auto) {
-            s_auto_mode = true;
+            s_current_fan_mode = k_fan_mode_auto;
             s_auto_transition_started_us = esp_timer_get_time();
             s_ignore_auto_related_percent_setting = true;
             s_ignore_auto_related_manual_mode = true;
@@ -346,7 +359,8 @@ static esp_err_t handle_fan_attribute_update(uint32_t attribute_id, esp_matter_a
             schedule_speed_command(k_auto_speed);
             val->val.u8 = k_fan_mode_auto;
         } else {
-            if (s_auto_mode && s_ignore_auto_related_manual_mode && is_inside_auto_transition_guard()) {
+            if (s_current_fan_mode == k_fan_mode_auto && s_ignore_auto_related_manual_mode &&
+                is_inside_auto_transition_guard()) {
                 s_ignore_auto_related_manual_mode = false;
                 ESP_LOGI(TAG, "Matter command: FanMode=%u ignored during Auto transition", fan_mode);
                 val->val.u8 = k_fan_mode_auto;
@@ -355,7 +369,7 @@ static esp_err_t handle_fan_attribute_update(uint32_t attribute_id, esp_matter_a
 
             s_ignore_auto_related_percent_setting = false;
             s_ignore_auto_related_manual_mode = false;
-            s_auto_mode = false;
+            s_current_fan_mode = k_fan_mode_manual;
             ESP_LOGI(TAG, "Matter command: FanMode=%u -> Manual, keeping current speed", fan_mode);
             val->val.u8 = fan_mode_from_percent(confirmed_percent());
         }
@@ -461,7 +475,12 @@ static void hru_to_matter_task(void *arg)
 
     while (true) {
         if (hru_state_get_copy(&state) && state.online && hru_state_matches_pending_command(&state)) {
-            publish_fan_percent(hru_state_speed_to_matter_percent_for_model(state.model, state.speed));
+            uint8_t percent = hru_state_speed_to_matter_percent_for_model(state.model, state.speed);
+            uint8_t fan_mode = fan_mode_from_reported_state(&state, percent);
+            if (fan_mode == k_fan_mode_off) {
+                s_current_fan_mode = fan_mode;
+            }
+            publish_fan_percent(percent, fan_mode);
         }
 
         vTaskDelay(pdMS_TO_TICKS(k_publish_period_ms));
@@ -491,7 +510,7 @@ extern "C" void app_main(void)
     air_purifier::config_t air_purifier_config;
     air_purifier_config.fan_control.fan_mode = k_fan_mode_auto;
     air_purifier_config.fan_control.fan_mode_sequence = k_fan_mode_sequence_with_auto;
-    air_purifier_config.fan_control.percent_setting = nullable<uint8_t>();
+    air_purifier_config.fan_control.percent_setting = nullable<uint8_t>(auto_percent);
     air_purifier_config.fan_control.percent_current = auto_percent;
 
     endpoint_t *endpoint = air_purifier::create(node, &air_purifier_config, ENDPOINT_FLAG_NONE, nullptr);
