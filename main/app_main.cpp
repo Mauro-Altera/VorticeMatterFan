@@ -14,7 +14,6 @@
 #include <lib/support/CHIPMem.h>
 #include <lib/support/CodeUtils.h>
 #include <platform/CHIPDeviceLayer.h>
-#include <platform/DeviceInfoProvider.h>
 #include <app_reset.h>
 #include <sdkconfig.h>
 
@@ -37,104 +36,12 @@ static constexpr uint32_t k_publish_period_ms = 3000;
 static constexpr uint32_t k_command_debounce_ms = 600;
 
 static uint16_t s_fan_endpoint_id = 0;
-static uint16_t s_vacation_endpoint_id = 0;
 static bool s_internal_attribute_update = false;
 static uint8_t s_last_published_percent = UINT8_MAX;
 static portMUX_TYPE s_pending_command_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_pending_speed_valid = false;
 static hru_speed_t s_pending_speed = HRU_SPEED_0;
 static int64_t s_pending_speed_updated_us = 0;
-static int8_t s_last_published_vacation_on = -1;
-
-class VacationDeviceInfoProvider : public chip::DeviceLayer::DeviceInfoProvider {
-public:
-    class VacationUserLabelIterator : public UserLabelIterator {
-    public:
-        explicit VacationUserLabelIterator(chip::EndpointId endpoint) : m_endpoint(endpoint) {}
-
-        size_t Count() override
-        {
-            return m_endpoint == s_vacation_endpoint_id ? 1 : 0;
-        }
-
-        bool Next(UserLabelType &output) override
-        {
-            if (m_returned || Count() == 0) {
-                return false;
-            }
-
-            output.label = chip::CharSpan::fromCharString(k_label_name);
-            output.value = chip::CharSpan::fromCharString(k_label_value);
-            m_returned = true;
-            return true;
-        }
-
-        void Release() override
-        {
-            chip::Platform::Delete(this);
-        }
-
-    private:
-        chip::EndpointId m_endpoint = 0;
-        bool m_returned = false;
-    };
-
-    FixedLabelIterator *IterateFixedLabel(chip::EndpointId endpoint) override
-    {
-        (void)endpoint;
-        return nullptr;
-    }
-
-    UserLabelIterator *IterateUserLabel(chip::EndpointId endpoint) override
-    {
-        return chip::Platform::New<VacationUserLabelIterator>(endpoint);
-    }
-
-    SupportedLocalesIterator *IterateSupportedLocales() override
-    {
-        return nullptr;
-    }
-
-    SupportedCalendarTypesIterator *IterateSupportedCalendarTypes() override
-    {
-        return nullptr;
-    }
-
-protected:
-    CHIP_ERROR SetUserLabelAt(chip::EndpointId endpoint, size_t index, const UserLabelType &userLabel) override
-    {
-        (void)endpoint;
-        (void)index;
-        (void)userLabel;
-        return CHIP_NO_ERROR;
-    }
-
-    CHIP_ERROR DeleteUserLabelAt(chip::EndpointId endpoint, size_t index) override
-    {
-        (void)endpoint;
-        (void)index;
-        return CHIP_NO_ERROR;
-    }
-
-    CHIP_ERROR SetUserLabelLength(chip::EndpointId endpoint, size_t val) override
-    {
-        (void)endpoint;
-        (void)val;
-        return CHIP_NO_ERROR;
-    }
-
-    CHIP_ERROR GetUserLabelLength(chip::EndpointId endpoint, size_t &val) override
-    {
-        val = endpoint == s_vacation_endpoint_id ? 1 : 0;
-        return CHIP_NO_ERROR;
-    }
-
-private:
-    static constexpr const char *k_label_name = "name";
-    static constexpr const char *k_label_value = "Vacanza";
-};
-
-static VacationDeviceInfoProvider s_vacation_device_info_provider;
 
 static void open_commissioning_window()
 {
@@ -303,69 +210,6 @@ static void publish_fan_percent(uint8_t percent)
     s_last_published_percent = percent;
 }
 
-static void publish_vacation_on(bool on)
-{
-    if (s_vacation_endpoint_id == 0) {
-        return;
-    }
-
-    int8_t on_value = on ? 1 : 0;
-    if (on_value == s_last_published_vacation_on) {
-        return;
-    }
-
-    s_internal_attribute_update = true;
-    esp_matter_attr_val_t on_off = esp_matter_bool(on);
-    attribute::update(s_vacation_endpoint_id,
-                      OnOff::Id,
-                      OnOff::Attributes::OnOff::Id,
-                      &on_off);
-    s_internal_attribute_update = false;
-    s_last_published_vacation_on = on_value;
-}
-
-static void set_vacation_endpoint_name(endpoint_t *endpoint)
-{
-    static char vacation_endpoint_name[] = "Vacanza";
-    static const chip::app::DataModel::Provider::SemanticTag vacation_tags[] = {
-        {
-            .namespaceID = 0,
-            .tag = 0,
-            .label = chip::MakeOptional(
-                chip::app::DataModel::Nullable<chip::CharSpan>(
-                    chip::CharSpan::fromCharString(vacation_endpoint_name))),
-        },
-    };
-
-#if CHIP_CONFIG_USE_ENDPOINT_UNIQUE_ID
-    cluster_t *descriptor_cluster = cluster::get(endpoint, cluster::descriptor::Id);
-    if (descriptor_cluster == nullptr) {
-        ESP_LOGW(TAG, "Could not set Vacation endpoint name: Descriptor cluster not found");
-    } else if (cluster::descriptor::attribute::create_endpoint_unique_id(
-            descriptor_cluster,
-            vacation_endpoint_name,
-            sizeof(vacation_endpoint_name)) == nullptr) {
-        ESP_LOGW(TAG, "Could not set Vacation endpoint name");
-    }
-#endif
-
-    cluster_t *descriptor_cluster_for_tags = cluster::get(endpoint, Descriptor::Id);
-    if (descriptor_cluster_for_tags == nullptr) {
-        ESP_LOGW(TAG, "Could not set Vacation endpoint tag label: Descriptor cluster not found");
-        return;
-    }
-
-    cluster::descriptor::feature::tag_list::add(descriptor_cluster_for_tags);
-    if (endpoint::set_semantic_tags(endpoint, vacation_tags, 1) != ESP_OK) {
-        ESP_LOGW(TAG, "Could not set Vacation endpoint tag label");
-    }
-}
-
-static void register_vacation_device_info_provider()
-{
-    chip::DeviceLayer::SetDeviceInfoProvider(&s_vacation_device_info_provider);
-}
-
 static esp_err_t app_identification_cb(identification::callback_type_t type,
                                        uint16_t endpoint_id,
                                        uint8_t effect_id,
@@ -411,24 +255,6 @@ static esp_err_t handle_fan_attribute_update(uint32_t attribute_id, esp_matter_a
     return ESP_OK;
 }
 
-static esp_err_t handle_vacation_attribute_update(uint32_t attribute_id, esp_matter_attr_val_t *val)
-{
-    if (s_internal_attribute_update) {
-        return ESP_OK;
-    }
-
-    if (attribute_id == OnOff::Attributes::OnOff::Id) {
-        hru_model_t model = current_hru_model();
-        hru_speed_t speed = val->val.b ? hru_state_model_vacation_speed(model) : HRU_SPEED_2;
-        ESP_LOGI(TAG, "Matter command: Vacation=%s model=%d -> V%d",
-                 val->val.b ? "on" : "off", model, speed);
-        schedule_speed_command(speed);
-        return ESP_OK;
-    }
-
-    return ESP_OK;
-}
-
 static esp_err_t app_attribute_update_cb(attribute::callback_type_t type,
                                          uint16_t endpoint_id,
                                          uint32_t cluster_id,
@@ -438,10 +264,6 @@ static esp_err_t app_attribute_update_cb(attribute::callback_type_t type,
 {
     if ((type == attribute::PRE_UPDATE) && (endpoint_id == s_fan_endpoint_id) && (cluster_id == FanControl::Id)) {
         return handle_fan_attribute_update(attribute_id, val);
-    }
-
-    if ((type == attribute::PRE_UPDATE) && (endpoint_id == s_vacation_endpoint_id) && (cluster_id == OnOff::Id)) {
-        return handle_vacation_attribute_update(attribute_id, val);
     }
 
     return ESP_OK;
@@ -529,10 +351,7 @@ static void hru_to_matter_task(void *arg)
 
     while (true) {
         if (hru_state_get_copy(&state)) {
-            hru_speed_t vacation_speed = hru_state_model_vacation_speed(state.model);
-            bool vacation_on = state.speed == vacation_speed;
-            publish_vacation_on(vacation_on);
-            publish_fan_percent(vacation_on ? 0 : hru_state_speed_to_matter_percent_for_model(state.model, state.speed));
+            publish_fan_percent(hru_state_speed_to_matter_percent_for_model(state.model, state.speed));
         }
 
         vTaskDelay(pdMS_TO_TICKS(k_publish_period_ms));
@@ -572,19 +391,6 @@ extern "C" void app_main(void)
     s_fan_endpoint_id = endpoint::get_id(endpoint);
     ESP_LOGI(TAG, "Matter Air Purifier endpoint created: endpoint_id=%u", s_fan_endpoint_id);
 
-    on_off_light::config_t vacation_config;
-    vacation_config.on_off.on_off = false;
-    endpoint_t *vacation_endpoint = on_off_light::create(node, &vacation_config, ENDPOINT_FLAG_NONE, nullptr);
-    if (vacation_endpoint == nullptr) {
-        ESP_LOGE(TAG, "Failed to create Vacation endpoint");
-        return;
-    }
-    set_vacation_endpoint_name(vacation_endpoint);
-    cluster::user_label::config_t vacation_user_label_config;
-    cluster::user_label::create(vacation_endpoint, &vacation_user_label_config, CLUSTER_FLAG_SERVER);
-    s_vacation_endpoint_id = endpoint::get_id(vacation_endpoint);
-    ESP_LOGI(TAG, "Vacation On/Off Light endpoint created: endpoint_id=%u", s_vacation_endpoint_id);
-
 #if CHIP_DEVICE_CONFIG_ENABLE_THREAD
     esp_openthread_platform_config_t openthread_config = {
         .radio_config = ESP_OPENTHREAD_DEFAULT_RADIO_CONFIG(),
@@ -593,8 +399,6 @@ extern "C" void app_main(void)
     };
     set_openthread_platform_config(&openthread_config);
 #endif
-
-    register_vacation_device_info_provider();
 
     err = esp_matter::start(app_event_cb);
     if (err != ESP_OK) {

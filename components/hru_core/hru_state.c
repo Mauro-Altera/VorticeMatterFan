@@ -112,12 +112,19 @@ uint8_t hru_state_speed_to_matter_percent_for_model(hru_model_t model, hru_speed
     }
 
     uint8_t normal_max_speed = hru_state_model_normal_max_speed(model);
+    uint8_t step_count = (uint8_t)(normal_max_speed + 1U);
+
+    if (speed == hru_state_model_vacation_speed(model))
+    {
+        return (uint8_t)(100U / step_count);
+    }
+
     if (speed >= (hru_speed_t)normal_max_speed)
     {
         return 100;
     }
 
-    return (uint8_t)(((uint16_t)speed * 100U) / normal_max_speed);
+    return (uint8_t)((((uint16_t)speed + 1U) * 100U) / step_count);
 }
 
 hru_speed_t hru_state_matter_percent_to_speed_for_model(hru_model_t model, uint8_t percent)
@@ -133,11 +140,14 @@ hru_speed_t hru_state_matter_percent_to_speed_for_model(hru_model_t model, uint8
     }
 
     uint8_t normal_max_speed = hru_state_model_normal_max_speed(model);
-    uint8_t speed = (uint8_t)(((uint16_t)percent * normal_max_speed + 99U) / 100U);
-    if (speed == 0)
+    uint8_t step_count = (uint8_t)(normal_max_speed + 1U);
+    uint8_t step = (uint8_t)(((uint16_t)percent * step_count + 99U) / 100U);
+    if (step <= 1U)
     {
-        speed = 1;
+        return hru_state_model_vacation_speed(model);
     }
+
+    uint8_t speed = (uint8_t)(step - 1U);
     if (speed > normal_max_speed)
     {
         speed = normal_max_speed;
